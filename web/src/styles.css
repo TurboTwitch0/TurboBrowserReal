@@ -329,6 +329,10 @@ a svg {
   background: #747f9b;
 }
 
+.connection[data-status="pending"]::before {
+  background: #f6c78d;
+}
+
 button.connection:hover {
   background-color: #252a3a;
 }
@@ -641,6 +645,26 @@ input.omnibox::placeholder {
   width: min(100%, 640px);
   margin: auto 0;
   text-align: center;
+}
+
+.engine-pending-notice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 100%;
+  margin: 0 0 15px;
+  padding: 8px 11px;
+  border: 1px solid #7e6f64;
+  border-radius: 9px;
+  background: #1a1b2e;
+  color: #f4d5b1;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.engine-pending-notice svg {
+  flex: 0 0 auto;
 }
 
 .hub-emblem {

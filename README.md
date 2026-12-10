@@ -6,6 +6,7 @@ Orbit hosts its React viewer and Chromium engine separately. Vercel serves the s
 | --- | --- | --- |
 | Vercel at build time | `VITE_API_URL` | Exact HTTPS origin of the engine, for example `https://engine.example.com`. Omit the trailing slash. |
 | Vercel at build time | `VITE_WS_URL` | The same engine's WebSocket endpoint, for example `wss://engine.example.com/ws`. |
+| Vercel, optional | `VITE_ENGINE_PENDING` | Set to `1` to publish the Hub before either engine endpoint is configured. Local tools remain available. Configure both endpoints and redeploy to enable browsing. |
 | Container at runtime | `ORBIT_ORIGIN` | Exact HTTPS origin of the viewer, for example `https://universalbrowser.vercel.app`. Use the actual assigned host, without a trailing slash. |
 | Container secret | `ORBIT_ACCESS_TOKEN` | Shared sign-in credential of at least 24 bytes. Generate a random value with `openssl rand -hex 32` and store it in the backend host's secret settings. |
 | Container, optional | `PORT` or `ORBIT_PORT` | The ingress port. The image listens on all interfaces and defaults to 3001. `ORBIT_PORT` takes precedence. |
@@ -14,7 +15,7 @@ Orbit hosts its React viewer and Chromium engine separately. Vercel serves the s
 | Container, optional | `ORBIT_TRUST_PROXY_NETWORKS` | Exact trusted ingress IPs or CIDRs, comma-separated. By default the rate limiter uses the TCP peer and ignores forwarded IPs. |
 | Container, optional | `ORBIT_DOWNLOAD_DIR` | An existing, writable scratch root, private to this worker's deployment. Defaults to the system temporary directory. |
 
-The two Vite values are public. Keep credentials in the container's secret store. Build the viewer again after changing either endpoint.
+Vite exposes these build settings to the viewer. Keep credentials in the container's secret store. Build the viewer again after changing either endpoint.
 
 ## Project files
 
@@ -26,6 +27,7 @@ The two Vite values are public. Keep credentials in the container's secret store
 ├── README.md
 ├── package.json
 ├── package-lock.json
+├── render.yaml
 ├── vercel.json
 ├── vite.config.js
 ├── server/
@@ -70,6 +72,8 @@ npm run dev:web
 Open `http://127.0.0.1:5173` locally. Vite forwards `/api` and `/ws` to the loopback engine on port 3001. If you change the port, set it for both commands. Without a packaged Playwright browser, you can set `ORBIT_CHROMIUM_EXECUTABLE` to a compatible Chromium executable. Tests may run without Chromium sandboxing inside an isolated development environment. Production checks both the process UID and the Chromium sandbox setting.
 
 ## Deploy the engine
+
+The [Render Blueprint](https://render.com/deploy?repo=https://github.com/TurboTwitch0/TurboBrowserReal) configures one free web service, generates the access token in Render, and sets the viewer origin to `https://universalbrowser.vercel.app`. Change that origin if your viewer uses another domain. Use the HTTPS service URL that Render assigns for `VITE_API_URL`, and its `wss://` counterpart ending in `/ws` for `VITE_WS_URL`. Verify Chromium startup and navigation on the provisioned host.
 
 Use the repository root as the Docker build context on Railway, Render, or Fly.io. Select a Linux worker with support for Chromium's unprivileged user namespaces and long-lived WebSocket upgrades. Configure the variables above, HTTPS ingress, health checks at `/api/health`, and process restart on failure. Start with one replica. The ticket store, downloads, browser processes and connection limits belong to that replica. Scaling out needs consistent routing for the API and WebSocket or shared session infrastructure.
 

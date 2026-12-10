@@ -5,7 +5,7 @@ import {
   Sparkles, Star, TriangleAlert, WifiOff, X,
 } from 'lucide-react';
 import { RemoteView, useRemoteSession } from './RemoteView.jsx';
-import { apiConfigError, downloadFile, getApiConfig, loginApi } from './api.js';
+import { apiConfigError, downloadFile, enginePending, getApiConfig, loginApi } from './api.js';
 import {
   ACCENTS, DEFAULT_SETTINGS, DEFAULT_SHORTCUTS, HOME_URL, SEARCH_ENGINES, addressLabel,
   moveTab, normalizeEntries, normalizeSettings, parseAddress, useStoredState, visitHistory, webUrl,
@@ -21,6 +21,7 @@ const PANES = [
 
 const SHORTCUT_ICONS = { youtube: Play, github: GitFork, chatgpt: Sparkles, gmail: Mail };
 const EMPTY_REMOTE = { tabs: [], activeTabId: null };
+const PENDING_NOTICE = 'Browsing will be available when the browser engine is connected.';
 const EMPTY_TEXT = {
   bookmarks: 'Star a page to save it here.',
   history: 'Pages you visit appear here.',
@@ -44,7 +45,7 @@ function Favicon({ tab }) {
   return tab?.url && tab.url !== HOME_URL ? <Globe2 size={15} /> : <Orbit size={15} />;
 }
 
-function TabBar({ tabs, activeId, ready, status, latency, fps, reconnect, send, reorder }) {
+function TabBar({ tabs, activeId, ready, status, latency, fps, reconnect, send, reorder, onBrowseAttempt }) {
   const [draggedId, setDraggedId] = useState(null);
   const [dropId, setDropId] = useState(null);
 
@@ -74,6 +75,7 @@ function TabBar({ tabs, activeId, ready, status, latency, fps, reconnect, send, 
 
   const connectionLabel = {
     idle: 'Offline',
+    pending: 'Engine offline',
     connecting: 'Connecting',
     connected: 'Connected',
     reconnecting: 'Reconnecting',
@@ -130,8 +132,8 @@ function TabBar({ tabs, activeId, ready, status, latency, fps, reconnect, send, 
           );
         })}
       </div>
-      <IconButton Icon={Plus} label="New tab" className="new-tab" disabled={!ready}
-        onClick={() => send({ type: 'newTab' })} />
+      <IconButton Icon={Plus} label="New tab" className="new-tab" disabled={!ready && !enginePending}
+        onClick={() => enginePending ? onBrowseAttempt() : send({ type: 'newTab' })} />
       <div className="connection-group">
         {status === 'connected' && (Number.isFinite(latency) || Number.isFinite(fps)) && (
           <span className="network-stats" title="Connection latency and frames per second">
@@ -195,7 +197,7 @@ function Omnibox({ addressRef, active, history, ready, navigate, notify }) {
   return (
     <form className="address-form" onSubmit={(event) => {
       event.preventDefault();
-      if (value.trim()) submit(visible && selected >= 0 ? matches[selected].url : value);
+      if (enginePending || value.trim()) submit(visible && selected >= 0 ? matches[selected].url : value);
     }}>
       <div className="omnibox">
         <span className="address-security" title={Icon === LockKeyhole ? 'HTTPS address' : 'Search or enter a URL'}>
@@ -206,7 +208,9 @@ function Omnibox({ addressRef, active, history, ready, navigate, notify }) {
           aria-controls={visible ? 'orbit-suggestions' : undefined}
           aria-activedescendant={visible && selected >= 0 ? `orbit-suggestion-${selected}` : undefined}
           autoComplete="off" autoCapitalize="off" spellCheck={false} placeholder="Search or enter a URL"
-          value={value} disabled={!ready}
+          value={value} disabled={!ready && !enginePending} readOnly={enginePending}
+          aria-describedby={enginePending ? 'orbit-engine-pending' : undefined}
+          onClick={enginePending ? () => submit('') : undefined}
           onFocus={() => { focused.current = true; }}
           onBlur={() => {
             focused.current = false;
@@ -264,15 +268,22 @@ function Hub({ shortcuts, ready, navigate, engine, openSettings }) {
         <div className="hub-date">{date}</div>
         <h1 className="hub-title" id="hub-title">Orbit Hub</h1>
         <p className="hub-greeting">{greeting}</p>
+        {enginePending && (
+          <p className="engine-pending-notice" id="orbit-engine-pending" role="status">
+            <WifiOff size={16} aria-hidden="true" />{PENDING_NOTICE}
+          </p>
+        )}
         <form className="hub-search" onSubmit={(event) => {
           event.preventDefault();
-          if (query.trim() && navigate(query)) setQuery('');
+          if ((enginePending || query.trim()) && navigate(query)) setQuery('');
         }}>
           <Search size={20} aria-hidden="true" />
           <input aria-label="Search the web" type="text" autoComplete="off" spellCheck={false} maxLength={8192}
             placeholder={`Search with ${SEARCH_ENGINES[engine].name} or enter a URL`}
-            value={query} onChange={(event) => setQuery(event.target.value)} disabled={!ready} />
-          <button type="submit" title="Go" aria-label="Go" disabled={!ready || !query.trim()}>
+            value={query} onChange={(event) => setQuery(event.target.value)} disabled={!ready && !enginePending}
+            readOnly={enginePending} aria-describedby={enginePending ? 'orbit-engine-pending' : undefined}
+            onClick={enginePending ? () => navigate('') : undefined} />
+          <button type="submit" title="Go" aria-label="Go" disabled={!enginePending && (!ready || !query.trim())}>
             <ArrowUpRight size={18} aria-hidden="true" />
           </button>
         </form>
@@ -280,7 +291,8 @@ function Hub({ shortcuts, ready, navigate, engine, openSettings }) {
           {shortcuts.map(({ url, name, icon }) => {
             const ShortcutIcon = SHORTCUT_ICONS[icon] || Globe2;
             return (
-              <button className="shortcut" type="button" key={url} disabled={!ready} onClick={() => navigate(url)}>
+              <button className="shortcut" type="button" key={url} disabled={!ready && !enginePending}
+                onClick={() => navigate(url)}>
                 <span className="shortcut-icon" data-icon={icon}><ShortcutIcon size={21} aria-hidden="true" /></span>
                 <span className="shortcut-label">{name || addressLabel(url)}</span>
               </button>
@@ -414,7 +426,7 @@ function Drawer({ pane, setPane, bookmarks, setBookmarks, history, setHistory, d
                       <ArrowDownToLine size={16} aria-hidden="true" /><span>{label}</span>
                     </button>
                   ) : (
-                    <button className="drawer-item" type="button" title={label} disabled={!ready}
+                    <button className="drawer-item" type="button" title={label} disabled={!ready && !enginePending}
                       onClick={() => pane === 'tabs'
                         ? send({ type: 'activateTab', tabId: item.id }) : navigate(item.url)}>
                       <Favicon tab={item} />
@@ -571,7 +583,7 @@ export default function App() {
   useEffect(() => () => clearTimeout(noticeTimer.current), []);
 
   useEffect(() => {
-    if (apiConfigError) return;
+    if (enginePending || apiConfigError) return;
     const request = new AbortController();
     getApiConfig({ signal: request.signal }).then((result) => {
       if (!request.signal.aborted) setConfig(result);
@@ -648,7 +660,7 @@ export default function App() {
   }, [notify, setHistory]);
 
   const signInRequired = config?.authRequired && !authSession;
-  const enabled = Boolean(config && !signInRequired);
+  const enabled = Boolean(!enginePending && config && !signInRequired);
   const { status, send, frameRef, reconnect, latency, fps } = useRemoteSession({
     onMessage, enabled, authToken: authSession?.token, onAuthExpired: handleAuthExpired,
   });
@@ -693,6 +705,10 @@ export default function App() {
   }
 
   const navigate = useCallback((value) => {
+    if (enginePending) {
+      notify(PENDING_NOTICE);
+      return false;
+    }
     if (!ready) return false;
     const url = parseAddress(value, settings.searchEngine);
     if (!url) {
@@ -749,8 +765,9 @@ export default function App() {
     <div className="orbit" style={{ '--accent': settings.accent }}>
       <header className="chrome" aria-label="Browser controls">
         <TabBar tabs={remote.tabs} activeId={remote.activeTabId} ready={ready}
-          status={!config && !configError ? 'connecting' : status} latency={latency}
-          fps={activeURL ? fps : null} reconnect={restartSession} send={send} reorder={reorder} />
+          status={enginePending ? 'pending' : !config && !configError ? 'connecting' : status} latency={latency}
+          fps={activeURL ? fps : null} reconnect={restartSession} send={send} reorder={reorder}
+          onBrowseAttempt={() => navigate('')} />
         <div className="nav-bar">
           <nav className="navigation" aria-label="Page navigation">
             <IconButton Icon={ArrowLeft} label="Back" disabled={!ready || !active?.canGoBack}

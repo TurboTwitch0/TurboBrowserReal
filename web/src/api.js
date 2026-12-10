@@ -15,11 +15,14 @@ function apiOrigin() {
   return null;
 }
 
-const origin = apiOrigin();
+export const enginePending = import.meta.env.VITE_ENGINE_PENDING === '1'
+  && !import.meta.env.VITE_API_URL && !import.meta.env.VITE_WS_URL;
+
+const origin = enginePending ? null : apiOrigin();
 const expectedSocket = origin ? new URL('/ws', origin).href.replace(/^http/, 'ws') : null;
 const configuredSocket = import.meta.env.VITE_WS_URL?.trim();
 export const websocketURL = !configuredSocket || configuredSocket === expectedSocket ? expectedSocket : null;
-export const apiConfigError = !origin ? 'VITE_API_URL must be an HTTPS origin or an HTTP loopback origin.'
+export const apiConfigError = enginePending ? null : !origin ? 'VITE_API_URL must be an HTTPS origin or an HTTP loopback origin.'
   : !websocketURL ? 'VITE_WS_URL must use the same host and port as VITE_API_URL and end at /ws.' : null;
 
 class ApiError extends Error {
@@ -31,6 +34,7 @@ class ApiError extends Error {
 }
 
 async function request(path, { signal, token, json, method = 'GET', accept = 'application/json', timeout = 15_000 } = {}) {
+  if (enginePending) throw new ApiError('The browser engine is not connected.');
   if (apiConfigError) throw new ApiError(apiConfigError);
 
   const headers = { Accept: accept };
