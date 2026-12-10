@@ -38,6 +38,32 @@ class ProxyError extends Error {
   }
 }
 
+export class PinnedHttpAgent extends http.Agent {
+  getName(options) {
+    // The default key includes the pinned address and port. Keep virtual hosts separate too.
+    return `${super.getName(options)}:${options.orbitAuthority}`;
+  }
+
+  addRequest(request, options) {
+    if (this.totalSocketCount >= this.maxTotalSockets) {
+      const key = this.getName(options);
+      const reusable = this.freeSockets[key]?.some((socket) => !socket.destroyed);
+      if (!reusable) {
+        // Closing one idle connection lets the Agent service the newly queued destination.
+        const spare = Object.values(this.freeSockets).flat().find((socket) => !socket.destroyed);
+        spare?.destroy();
+      }
+    }
+    return super.addRequest(request, options);
+  }
+
+  keepSocketAlive(socket) {
+    // Same-destination requests already have first claim before this hook runs.
+    if (this.totalSocketCount >= this.maxTotalSockets && Object.keys(this.requests).length) return false;
+    return super.keepSocketAlive(socket);
+  }
+}
+
 function isPublic(address, family) {
   if (isIP(address) !== family) return false;
   if (family === 4) return !blocked.check(address, 'ipv4');
@@ -203,6 +229,17 @@ export async function createEgressProxy({ localTargetPort, trustedUpstream, upst
   }
 
   const resolvePublic = createPublicResolver();
+  const directAgents = new WeakMap();
+  function directAgent(socket) {
+    if (!directAgents.has(socket)) {
+      // A browser connection can reuse its own sockets, without sharing them with other clients.
+      const agent = new PinnedHttpAgent({ keepAlive: true, maxTotalSockets: 6, maxFreeSockets: 1, timeout: 5_000 });
+      directAgents.set(socket, agent);
+      socket.once('close', () => agent.destroy());
+    }
+    return directAgents.get(socket);
+  }
+
   async function route(rawUrl, type) {
     const target = parseTarget(rawUrl, type);
     if (target.host === '127.0.0.1' && target.port === localTargetPort) {
@@ -233,7 +270,8 @@ export async function createEgressProxy({ localTargetPort, trustedUpstream, upst
       method: req.method,
       path: upstream ? target.url.href.replace(/^ws:/, 'http:') : `${target.url.pathname}${target.url.search}`,
       headers,
-      agent: false,
+      orbitAuthority: target.authority,
+      agent: upstream || upgrade ? false : directAgent(req.socket),
     }));
   }
 
@@ -257,7 +295,7 @@ export async function createEgressProxy({ localTargetPort, trustedUpstream, upst
         res.writeHead(response.statusCode, cleanHeaders(response.headers));
         response.pipe(res);
       });
-      res.on('close', () => outgoing.destroy());
+      res.on('close', () => { if (!res.writableFinished) outgoing.destroy(); });
       req.pipe(outgoing);
     } catch (error) { fail(error); }
   });

@@ -31,6 +31,11 @@ async function listen(handler) {
 
 function fixture(request, response) {
   const { pathname, searchParams } = new URL(request.url, 'http://fixture');
+  if (pathname === '/first-layout') {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end('<!doctype html><title>Layout</title><script>document.title = "First layout " + innerWidth + "x" + innerHeight;</script>');
+    return;
+  }
   if (pathname === '/redirect') {
     response.writeHead(302, { Location: searchParams.get('destination') });
     response.end();
@@ -121,7 +126,7 @@ function webSocketUrl(backend) {
   return new URL('/ws', backend.replace('http:', 'ws:'));
 }
 
-async function connect(t, backend, { origin = backend, protocols = [], headers } = {}) {
+async function connect(t, backend, { origin = backend, protocols = [], headers, onFrame } = {}) {
   const socket = new WebSocket(webSocketUrl(backend), protocols, { origin, headers, handshakeTimeout: 5_000 });
   t.after(() => socket.terminate());
   const events = [];
@@ -132,6 +137,7 @@ async function connect(t, backend, { origin = backend, protocols = [], headers }
       const image = data.subarray(delimiter + 1);
       const webp = image.toString('ascii', 0, 4) === 'RIFF' && image.toString('ascii', 8, 12) === 'WEBP';
       entry = { type: 'frame', id: data.toString('utf8', 0, delimiter), webp };
+      onFrame?.(image);
     } else {
       entry = JSON.parse(data.toString('utf8'));
     }
@@ -319,6 +325,10 @@ test('Orbit runs real browser tabs and forwards interaction from its React inter
     await page.goto(origin);
     await page.getByRole('heading', { name: 'Orbit Hub' }).waitFor();
     const address = page.getByRole('textbox', { name: 'Address and search' }).or(page.getByRole('combobox', { name: 'Address and search' }));
+    const surface = await page.locator('#orbit-surface').evaluate((el) => [el.clientWidth, el.clientHeight]);
+    await address.fill(`${siteOrigin}/first-layout`);
+    await address.press('Enter');
+    await page.getByRole('tab', { name: 'First layout ' + surface.join('x') }).waitFor({ timeout: 8_000 });
     await address.fill(`${siteOrigin}/alpha`);
     await address.press('Enter');
     await page.getByRole('tab', { name: 'Alpha fixture' }).waitFor();
@@ -375,6 +385,69 @@ test('Orbit runs real browser tabs and forwards interaction from its React inter
     await page.getByRole('button', { name: 'Open quick tools' }).click();
     await page.locator('aside').getByRole('button', { name: /^Typed orbit/ }).click();
     await page.getByRole('tab', { name: 'Alpha fixture' }).waitFor();
+  });
+
+  await t.test('offers the original search on the device after a verification redirect', async (t) => {
+    const browser = await chromium.launch({
+      executablePath: process.env.ORBIT_CHROMIUM_EXECUTABLE || undefined,
+      chromiumSandbox: false,
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1250, height: 850 } });
+    const redirectedURL = `${siteOrigin}/verification?session=fixture`;
+    let submittedURL;
+    let publish;
+    let submissions = 0;
+    await page.routeWebSocket(/\/ws$/, (socket) => {
+      publish = (url, title, loading = false) => {
+        const tab = { id: 'search-fixture', url, title, loading };
+        socket.send(JSON.stringify({ type: 'tabs', tabs: [tab], activeTabId: tab.id }));
+      };
+      publish('', 'New Tab');
+      socket.onMessage((payload) => {
+        const message = JSON.parse(payload);
+        if (message.type !== 'navigate') return;
+        submittedURL = message.url;
+        publish(submittedURL, 'Loading search', true);
+        publish(redirectedURL, 'Loading verification', true);
+        publish(redirectedURL, `Verification fixture ${++submissions}`);
+      });
+    });
+
+    await page.goto(origin);
+    const query = page.getByRole('textbox', { name: 'Search the web' });
+    await query.fill("what's orbit");
+    await query.press('Enter');
+    await page.getByRole('tab', { name: 'Verification fixture 1' }).waitFor();
+    assert.equal(new URL(submittedURL).searchParams.get('q'), "what's orbit");
+    await page.waitForFunction((expected) =>
+      document.querySelector('input[aria-label="Address and search"]')?.value === expected, redirectedURL);
+    const link = page.getByRole('link', { name: 'Open on my device' });
+    assert.equal(await link.getAttribute('href'), submittedURL);
+    assert.equal(await link.getAttribute('target'), '_blank');
+    assert.deepEqual(new Set((await link.getAttribute('rel')).split(' ')), new Set(['noopener', 'noreferrer']));
+    assert.equal(await link.getAttribute('referrerpolicy'), 'no-referrer');
+
+    const cleanSearch = new URL(submittedURL);
+    cleanSearch.search = '?q=another%20search';
+    const searchWithMetadata = new URL(cleanSearch);
+    searchWithMetadata.searchParams.append('session', 'fixture');
+    searchWithMetadata.searchParams.append('source', 'fixture');
+    const address = page.getByRole('combobox', { name: 'Address and search' });
+    await address.fill(searchWithMetadata.href);
+    await address.press('Enter');
+    await page.getByRole('tab', { name: 'Verification fixture 2' }).waitFor();
+    assert.equal(await link.getAttribute('href'), cleanSearch.href);
+
+    const onPageSearch = new URL(cleanSearch);
+    onPageSearch.search = '?q=streamed%20page';
+    const onPageWithMetadata = new URL(onPageSearch);
+    onPageWithMetadata.searchParams.append('session', 'fixture');
+    publish(onPageWithMetadata.href, 'Search started on page', true);
+    publish(redirectedURL, 'Loading verification', true);
+    publish(redirectedURL, 'On-page verification fixture');
+    await page.getByRole('tab', { name: 'On-page verification fixture' }).waitFor();
+    assert.equal(await link.getAttribute('href'), onPageSearch.href);
   });
 });
 
@@ -489,4 +562,83 @@ test('browser activity extends the idle deadline while passive traffic leaves it
   const fresh = await replacement.waitFor((event) => Boolean(activeTab(event)));
   assert.equal(fresh.tabs.length, 1);
   assert.notEqual(fresh.activeTabId, initial.activeTabId);
+});
+
+test('a frozen authenticated viewer only queues five frames and resumes with the latest image', { timeout: 30_000 }, async (t) => {
+  const site = await listen((request, response) => {
+    if (request.url !== '/flow') return response.writeHead(404).end();
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><title>Frame window fixture</title>
+      <body style="background:#cc1333">
+      <button id="latest" style="position:fixed;top:10px;left:10px;width:170px;height:50px">Change frame</button>
+      <script>
+        let turn = false;
+        const animation = setInterval(() => {
+          turn = !turn;
+          document.body.style.background = turn ? '#2033cc' : '#cc1333';
+        }, 80);
+        document.getElementById('latest').onclick = () => {
+          clearInterval(animation);
+          document.body.style.background = '#00e560';
+          document.title = 'Latest frame fixture';
+        };
+      </script>`);
+  });
+  t.after(() => site.close());
+  const origin = `http://127.0.0.1:${site.address().port}`;
+  const accessToken = 'orbit-local-frame-window-fixture-token';
+  const backend = await startOrbit(t, site.address().port, {
+    ORBIT_TEST_SPLIT_AUTH: '1',
+    ORBIT_ORIGIN: origin,
+    ORBIT_ACCESS_TOKEN: accessToken,
+  });
+  const login = await requestApi(backend, '/api/login', {
+    method: 'POST', headers: { Origin: origin }, body: { token: accessToken },
+  });
+  assert.equal(login.status, 200);
+  const { token } = JSON.parse(login.body);
+  const issued = await requestApi(backend, '/api/session-ticket', {
+    method: 'POST', headers: { Origin: origin, Authorization: 'Bearer ' + token },
+  });
+  assert.equal(issued.status, 200);
+  const { ticket } = JSON.parse(issued.body);
+  let count = 0;
+  let latestImage;
+  const wire = await connect(t, backend, {
+    origin, protocols: ['orbit.v1', 'ticket.' + ticket],
+    onFrame(image) { count++; latestImage = image; },
+  });
+  assert.equal(wire.protocol, 'orbit.v1');
+  await wire.waitFor((event) => Boolean(activeTab(event)));
+  wire.send({ type: 'frameFlow', version: 1 });
+  const { window } = await wire.waitFor((event) => event.type === 'frameFlow');
+  assert.equal(window, 5);
+  wire.send({ type: 'navigate', url: origin + '/flow' });
+  await wire.waitFor((event) => activeTab(event)?.title === 'Frame window fixture');
+  await wire.waitFor((event) => event.type === 'frame' && count >= window);
+  const preAck = wire.cursor();
+  wire.send({ type: 'frameAck', received: window + 1, displayed: 0 });
+  wire.send({ type: 'frameAck', received: window, displayed: window + 1 });
+  const pingAt = performance.now();
+  wire.send({ type: 'ping', id: 'frozen' });
+  await wire.waitFor((event) => event.type === 'pong' && event.id === 'frozen', preAck);
+  const pingMs = Math.round(performance.now() - pingAt);
+
+  wire.send({ type: 'mouse', action: 'down', button: 'left', x: 45, y: 30 });
+  wire.send({ type: 'mouse', action: 'up', button: 'left', x: 45, y: 30 });
+  await wire.waitFor((event) => activeTab(event)?.title === 'Latest frame fixture', preAck);
+  await delay(260);
+  assert.equal(count, window, 'Withheld or invalid acknowledgments must not advance the frame window.');
+
+  const resumeAt = performance.now();
+  const preResume = wire.cursor();
+  wire.send({ type: 'frameAck', received: window, displayed: 0 });
+  const frame = await wire.waitFor((event) => event.type === 'frame', preResume);
+  assert.equal(frame.webp, true);
+  const resumeMs = Math.round(performance.now() - resumeAt);
+  const resumedImage = latestImage;
+  const { default: sharp } = await import('sharp');
+  const [red, green, blue] = await sharp(resumedImage).extract({ left: 200, top: 200, width: 1, height: 1 }).raw().toBuffer();
+  assert.ok(green > 200 && red < 30 && blue < 130, 'Resume should show the latest green frame.');
+  t.diagnostic(`Outstanding frame ceiling ${window}. Frozen-viewer pong ${pingMs} ms. Latest frame after acknowledgment ${resumeMs} ms.`);
 });

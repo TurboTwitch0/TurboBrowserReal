@@ -30,6 +30,7 @@ const idleLifetime = testing ?
   Math.max(100, Math.min(defaultIdleLifetime, Number(process.env.ORBIT_TEST_IDLE_MS) || defaultIdleLifetime)) :
   defaultIdleLifetime;
 const accessProtocol = 'orbit.v1';
+const frameWindow = 5;
 const downloads = new Map();
 const sessions = new Map();
 const retainedQuota = { bytes: 0 };
@@ -255,6 +256,7 @@ sockets.on('connection', (socket, { principal, ip }) => {
     downloads: new Set(), pendingDownloads: new Set(), downloadBytes: 0, closed: false,
   };
   sessions.set(socket, state);
+  const frameFlow = { enabled: false, sent: 0, received: 0, displayed: 0 };
   let idleTimer = setTimeout(checkIdle, idleLifetime).unref();
   let closeDeadline;
   let expiration;
@@ -281,9 +283,13 @@ sockets.on('connection', (socket, { principal, ip }) => {
 
   function getStreamBudget() {
     const amount = socket.bufferedAmount;
-    if (socket.readyState !== WebSocket.OPEN || amount > 512 * 1024) return { fps: 6, quality: 36, drop: true };
-    if (amount > 256 * 1024) return { fps: 9, quality: 44, drop: false };
-    if (amount > 128 * 1024) return { fps: 16, quality: 55, drop: false };
+    const windowFull = frameFlow.enabled && frameFlow.sent - frameFlow.received >= frameWindow;
+    if (socket.readyState !== WebSocket.OPEN || windowFull || amount > 512 * 1024) {
+      return { fps: 6, quality: 36, drop: true };
+    }
+    const unpainted = frameFlow.enabled ? frameFlow.received - frameFlow.displayed : 0;
+    if (amount > 256 * 1024 || unpainted >= 8) return { fps: 9, quality: 44, drop: false };
+    if (amount > 128 * 1024 || unpainted >= 3) return { fps: 16, quality: 55, drop: false };
     return { fps: 24, quality: 72, drop: false };
   }
 
@@ -291,7 +297,10 @@ sockets.on('connection', (socket, { principal, ip }) => {
     if (socket.readyState !== WebSocket.OPEN) return;
     if (socket.bufferedAmount > 2 * 1024 * 1024) return closeSocket(1013, 'Connection too slow');
     if (Buffer.isBuffer(message)) {
-      if (!getStreamBudget().drop) socket.send(message);
+      if (!getStreamBudget().drop) {
+        socket.send(message);
+        frameFlow.sent++;
+      }
     } else {
       socket.send(JSON.stringify(message));
     }
@@ -359,6 +368,23 @@ sockets.on('connection', (socket, { principal, ip }) => {
     let message;
     try { message = JSON.parse(bytes.toString()); } catch { return; }
     if (!message || typeof message.type !== 'string') return;
+    if (message.type === 'frameFlow') {
+      if (message.version === 1 && !frameFlow.enabled) {
+        frameFlow.enabled = true;
+        send({ type: 'frameFlow', version: 1, window: frameWindow });
+      }
+      return;
+    }
+    if (message.type === 'frameAck') {
+      const { received, displayed } = message;
+      if (frameFlow.enabled && Number.isSafeInteger(received) && Number.isSafeInteger(displayed) &&
+          received >= frameFlow.received && received <= frameFlow.sent &&
+          displayed >= frameFlow.displayed && displayed <= received) {
+        frameFlow.received = received;
+        frameFlow.displayed = displayed;
+      }
+      return;
+    }
     if (message.type === 'ping') {
       if ((typeof message.id === 'string' && message.id.length <= 64) || Number.isSafeInteger(message.id)) {
         send({ type: 'pong', id: message.id });

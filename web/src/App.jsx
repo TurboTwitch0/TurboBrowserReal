@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, Clock3, GitFork, Globe2, House,
+  ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, Clock3, ExternalLink, GitFork, Globe2, House,
   LayoutGrid, LockKeyhole, LogOut, Mail, Orbit, PanelRight, Play, Plus, RotateCw, Search, Settings2,
   Sparkles, Star, TriangleAlert, WifiOff, X,
 } from 'lucide-react';
@@ -22,6 +22,8 @@ const PANES = [
 const SHORTCUT_ICONS = { youtube: Play, github: GitFork, chatgpt: Sparkles, gmail: Mail };
 const EMPTY_REMOTE = { tabs: [], activeTabId: null };
 const PENDING_NOTICE = 'Browsing will be available when the browser engine is connected.';
+const OPEN_ON_DEVICE = 'Open on my device';
+const SEARCH_ROUTES = Object.values(SEARCH_ENGINES).map(({ query }) => new URL(query));
 const EMPTY_TEXT = {
   bookmarks: 'Star a page to save it here.',
   history: 'Pages you visit appear here.',
@@ -36,6 +38,50 @@ function IconButton({ Icon, label, pressed, className = '', ...props }) {
       <Icon aria-hidden="true" size={17} strokeWidth={1.8} />
     </button>
   );
+}
+
+function DeviceLink({ url, toolbar = false, showLabel = false }) {
+  return (
+    <a className={toolbar ? 'icon-button device-toolbar' : 'action-button'} href={url} target="_blank"
+      rel="noopener noreferrer" referrerPolicy="no-referrer" title={OPEN_ON_DEVICE}
+      aria-label={toolbar ? OPEN_ON_DEVICE : undefined} data-labeled={toolbar && showLabel ? '' : undefined}>
+      <ExternalLink size={17} aria-hidden="true" />
+      {toolbar ? showLabel && <span className="device-toolbar-label">{OPEN_ON_DEVICE}</span> : OPEN_ON_DEVICE}
+    </a>
+  );
+}
+
+function cleanSearchDestination(value) {
+  const href = webUrl(value);
+  if (!href) return null;
+  const url = new URL(href);
+  const route = SEARCH_ROUTES.find(({ origin, pathname }) => origin === url.origin && pathname === url.pathname);
+  const query = url.searchParams.get('q');
+  if (!route || !query?.trim()) return null;
+  return new URL(`${route.pathname}?q=${encodeURIComponent(query)}`, route.origin).href;
+}
+
+function pendingDeviceSearch(tab) {
+  const searchURL = tab.loading && cleanSearchDestination(tab.url);
+  return searchURL ? { url: searchURL, searchURL, started: true } : null;
+}
+
+function retainDeviceIntent(intent, tab) {
+  if (!intent) return pendingDeviceSearch(tab);
+  if (intent.settled) {
+    if (tab.loading) return intent.finalURL === tab.url ? null : pendingDeviceSearch(tab);
+    const sameDestination = intent.finalURL === tab.url || (intent.failed && tab.error);
+    return sameDestination ? intent : null;
+  }
+  if (!intent.started) {
+    // The engine publishes the submitted URL before following any redirects.
+    return tab.loading && webUrl(tab.url) === intent.url ? { ...intent, started: true } : intent;
+  }
+  if (tab.loading) {
+    const searchURL = intent.searchURL || cleanSearchDestination(tab.url);
+    return searchURL === intent.searchURL ? intent : { ...intent, searchURL };
+  }
+  return { ...intent, settled: true, finalURL: tab.url, failed: Boolean(tab.error) };
 }
 
 function Favicon({ tab }) {
@@ -396,7 +442,7 @@ function Settings({ settings, updateSettings, shortcuts, setShortcuts, notify })
 }
 
 function Drawer({ pane, setPane, bookmarks, setBookmarks, history, setHistory, downloads,
-  tabs, ready, send, navigate, settingsProps, notice, onDownload, downloading }) {
+  tabs, ready, send, navigate, settingsProps, notice, onDownload, downloading, deviceURL }) {
   const header = PANES.find(({ value }) => value === pane).name;
   const items = { bookmarks, history, downloads, tabs }[pane];
   const remove = pane === 'bookmarks' ? setBookmarks : pane === 'history' ? setHistory : null;
@@ -413,6 +459,7 @@ function Drawer({ pane, setPane, bookmarks, setBookmarks, history, setHistory, d
             onClick={() => setPane(value)} />
         ))}
       </nav>
+      {deviceURL && <div className="drawer-device-action"><DeviceLink url={deviceURL} /></div>}
       <div className="drawer-body">
         {pane === 'settings' ? <Settings {...settingsProps} /> : items.length ? (
           <ul className="drawer-list">
@@ -448,13 +495,18 @@ function Drawer({ pane, setPane, bookmarks, setBookmarks, history, setHistory, d
   );
 }
 
-function PageState({ Icon, title, detail, label, onAction }) {
+function PageState({ Icon, title, detail, label, onAction, deviceURL }) {
   return (
     <section className="page-state" role="status">
       <span className="page-state-icon"><Icon aria-hidden="true" size={23} /></span>
       <h1 className="page-state-title">{title}</h1>
       <p className="page-state-copy">{detail}</p>
-      {onAction && <button className="action-button" type="button" onClick={onAction}>{label}</button>}
+      {(onAction || deviceURL) && (
+        <div className="page-state-actions">
+          {onAction && <button className="action-button" type="button" onClick={onAction}>{label}</button>}
+          {deviceURL && <DeviceLink url={deviceURL} />}
+        </div>
+      )}
     </section>
   );
 }
@@ -569,7 +621,9 @@ export default function App() {
   const [shortcuts, setShortcuts] = useStoredState('shortcuts', DEFAULT_SHORTCUTS, normalizeEntries);
   const [settings, setSettings] = useStoredState('settings', DEFAULT_SETTINGS, normalizeSettings);
   const addressRef = useRef(null);
+  const surfaceRef = useRef(null);
   const lastVisits = useRef(new Map());
+  const deviceIntents = useRef(new Map());
   const sessionEpoch = useRef(0);
   const activeDownload = useRef(null);
   const noticeTimer = useRef(null);
@@ -602,6 +656,7 @@ export default function App() {
     setDownloading(null);
     setClipboard(null);
     lastVisits.current.clear();
+    deviceIntents.current.clear();
   }, []);
 
   const endSession = useCallback((expired) => {
@@ -625,10 +680,12 @@ export default function App() {
 
   const onMessage = useCallback((message) => {
     if (message.type === 'tabs') {
-      setRemote(message);
       const visits = [];
       const snapshot = new Map();
+      const intents = new Map();
       for (const tab of message.tabs) {
+        const intent = retainDeviceIntent(deviceIntents.current.get(tab.id), tab);
+        if (intent) intents.set(tab.id, intent);
         const previous = lastVisits.current.get(tab.id);
         if (tab.loading) {
           if (previous) snapshot.set(tab.id, previous);
@@ -639,7 +696,9 @@ export default function App() {
         snapshot.set(tab.id, { url: tab.url, title });
         if (previous?.url !== tab.url || previous?.title !== title) visits.push({ url: tab.url, title });
       }
+      deviceIntents.current = intents;
       lastVisits.current = snapshot;
+      setRemote({ ...message, deviceIntent: intents.get(message.activeTabId) });
       if (visits.length) setHistory((items) => visitHistory(items, visits));
     }
     if (message.type === 'download' && message.download?.id) {
@@ -671,7 +730,22 @@ export default function App() {
 
   const active = remote.tabs.find((tab) => tab.id === remote.activeTabId);
   const ready = enabled && status === 'connected' && Boolean(active);
+  const activeId = remote.activeTabId;
+  useEffect(() => {
+    if (!ready) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const width = Math.round(entry.contentRect.width);
+      const height = Math.round(entry.contentRect.height);
+      if (width > 0 && height > 0) send({ type: 'resize', tabId: activeId, width, height });
+    });
+    observer.observe(surfaceRef.current);
+    return () => observer.disconnect();
+  }, [ready, activeId, send]);
   const activeURL = webUrl(active?.url);
+  const deviceIntent = remote.deviceIntent;
+  const searchDeviceURL = (deviceIntent?.started && deviceIntent.searchURL) || cleanSearchDestination(activeURL);
+  const failedDeviceURL = active?.error && deviceIntent?.started ? deviceIntent.url : null;
+  const deviceURL = ready ? searchDeviceURL || failedDeviceURL || activeURL : null;
   const bookmarked = Boolean(activeURL && bookmarks.some(({ url }) => url === activeURL));
 
   function restartSession() {
@@ -710,14 +784,18 @@ export default function App() {
       return false;
     }
     if (!ready) return false;
-    const url = parseAddress(value, settings.searchEngine);
+    const destination = parseAddress(value, settings.searchEngine);
+    const url = destination === HOME_URL ? HOME_URL : webUrl(destination);
     if (!url) {
       notify('Enter a valid HTTP or HTTPS address.');
       return false;
     }
-    send(url === HOME_URL ? { type: 'home' } : { type: 'navigate', url });
+    const sent = send(url === HOME_URL ? { type: 'home', tabId: activeId } : { type: 'navigate', tabId: activeId, url });
+    if (!sent) return false;
+    if (url === HOME_URL) deviceIntents.current.delete(activeId);
+    else deviceIntents.current.set(activeId, { url, searchURL: cleanSearchDestination(url) });
     return true;
-  }, [notify, ready, send, settings.searchEngine]);
+  }, [activeId, notify, ready, send, settings.searchEngine]);
 
   const reload = useCallback(() => {
     if (activeURL) send({ type: 'reload' });
@@ -781,6 +859,7 @@ export default function App() {
           </nav>
           <Omnibox addressRef={addressRef} active={active} history={history} ready={ready} navigate={navigate} notify={notify} />
           <div className="nav-tools">
+            {deviceURL && !active?.error && <DeviceLink url={deviceURL} toolbar showLabel={Boolean(searchDeviceURL)} />}
             <IconButton Icon={Star} label={bookmarked ? 'Remove bookmark' : 'Bookmark this page'} pressed={bookmarked}
               className="bookmark-button" disabled={!ready || !activeURL || Boolean(active?.error)} onClick={toggleBookmark} />
             <span className="chrome-divider" aria-hidden="true" />
@@ -793,7 +872,7 @@ export default function App() {
         {ready && active?.loading && <div className="chrome-progress" role="progressbar" aria-label="Page loading" />}
       </header>
       <main className="workspace">
-        <div className="surface" id="orbit-surface" role={active ? 'tabpanel' : undefined}
+        <div className="surface" id="orbit-surface" ref={surfaceRef} role={active ? 'tabpanel' : undefined}
           aria-labelledby={active ? `orbit-tab-${active.id}` : undefined}>
           {configError ? (
             <PageState Icon={WifiOff} title="Browser engine unavailable" detail={configError}
@@ -811,7 +890,7 @@ export default function App() {
               label="Reconnect" onAction={restartSession} />
           ) : active?.error ? (
             <PageState Icon={TriangleAlert} title="This page could not be loaded" detail={active.error}
-              label="Try again" onAction={() => send({ type: 'reload' })} />
+              label="Try again" onAction={() => send({ type: 'reload' })} deviceURL={deviceURL} />
           ) : ready && active?.url && active.url !== HOME_URL ? (
             <RemoteView key={active.id} tabId={active.id} frameRef={frameRef} send={send} />
           ) : (
@@ -823,6 +902,7 @@ export default function App() {
           <Drawer pane={pane} setPane={setPane} bookmarks={bookmarks} setBookmarks={setBookmarks}
             history={history} setHistory={setHistory} downloads={downloads} tabs={remote.tabs} ready={ready}
             send={send} navigate={navigate} notice={notice} onDownload={saveDownload} downloading={downloading}
+            deviceURL={active?.error ? null : deviceURL}
             settingsProps={{ settings, updateSettings: setSettings,
               shortcuts, setShortcuts, notify }} />
         )}

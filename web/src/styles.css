@@ -269,6 +269,27 @@ a svg {
   color: #555d73;
 }
 
+.device-toolbar-label,
+.drawer-device-action {
+  display: none;
+}
+
+@media (min-width: 900px) {
+  .device-toolbar[data-labeled] {
+    width: auto;
+    flex: 0 0 auto;
+    gap: 7px;
+    padding-inline: 9px;
+    color: var(--accent-bright);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .device-toolbar-label {
+    display: inline;
+  }
+}
+
 .icon-button[aria-pressed="true"],
 .icon-button[data-active]:not([data-active="false"]) {
   background: var(--accent-fill);
@@ -897,6 +918,13 @@ input.omnibox::placeholder {
   overflow-wrap: anywhere;
 }
 
+.page-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 9px;
+}
+
 .login-state {
   justify-content: safe center;
 }
@@ -1354,6 +1382,15 @@ input.omnibox::placeholder {
 }
 
 @media (max-width: 580px) {
+  .drawer-device-action {
+    display: flex;
+    padding: 10px 14px 0;
+  }
+
+  .orbit:has(.drawer-device-action) .device-toolbar {
+    display: none;
+  }
+
   .tab-strip {
     min-height: 47px;
     gap: 4px;

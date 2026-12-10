@@ -6,6 +6,7 @@ const decoder = new TextDecoder();
 const buttonNames = ['left', 'middle', 'right', 'back', 'forward'];
 const pingInterval = 4000;
 const pingTimeout = 16_000;
+const frameAckInterval = 45;
 
 function webpFrame(data) {
   const bytes = new Uint8Array(data);
@@ -50,6 +51,7 @@ export function useRemoteSession({ onMessage, enabled = true, authToken = null, 
     let metricsTimer;
     let pendingRequest;
     let socket;
+    let feedback;
     let ping = null;
     let pingId = 0;
     let lastSample = performance.now();
@@ -57,6 +59,8 @@ export function useRemoteSession({ onMessage, enabled = true, authToken = null, 
     function clearAttempt() {
       clearTimeout(attemptTimer);
       clearInterval(metricsTimer);
+      clearTimeout(feedback?.timer);
+      feedback = null;
       pendingRequest?.abort();
       pendingRequest = null;
       if (socket) {
@@ -111,6 +115,29 @@ export function useRemoteSession({ onMessage, enabled = true, authToken = null, 
       socket.send(JSON.stringify({ type: 'ping', id: ping.id }));
     }
 
+    function flushFrameAck() {
+      if (!feedback) return;
+      clearTimeout(feedback.timer);
+      feedback.timer = null;
+      if (socket?.readyState !== WebSocket.OPEN || !feedback.enabled) return;
+      const { received, displayed, reportedReceived, reportedDisplayed } = feedback;
+      if (received === reportedReceived && displayed === reportedDisplayed) return;
+      socket.send(JSON.stringify({ type: 'frameAck', received, displayed }));
+      feedback.reportedReceived = received;
+      feedback.reportedDisplayed = displayed;
+    }
+
+    function scheduleFrameAck() {
+      if (feedback?.enabled && feedback.timer === null) {
+        feedback.timer = setTimeout(flushFrameAck, frameAckInterval);
+      }
+    }
+
+    function visibilityChanged() {
+      ping = null;
+      flushFrameAck();
+    }
+
     async function connect() {
       if (!active) return;
       if (!navigator.onLine) {
@@ -135,6 +162,8 @@ export function useRemoteSession({ onMessage, enabled = true, authToken = null, 
 
       socket.binaryType = 'arraybuffer';
       socketRef.current = socket;
+      const counts = { enabled: false, received: 0, displayed: 0, reportedReceived: 0, reportedDisplayed: 0, timer: null };
+      feedback = counts;
       socket.onclose = (event) => {
         if (!active) return;
         if (event.code === 4001) expired();
@@ -147,6 +176,7 @@ export function useRemoteSession({ onMessage, enabled = true, authToken = null, 
       };
       socket.onopen = () => {
         lastSample = performance.now();
+        socket.send(JSON.stringify({ type: 'frameFlow', version: 1 }));
         sample();
         metricsTimer = setInterval(sample, pingInterval);
       };
@@ -154,6 +184,11 @@ export function useRemoteSession({ onMessage, enabled = true, authToken = null, 
         if (typeof event.data === 'string') {
           let message;
           try { message = JSON.parse(event.data); } catch { return; }
+          if (message.type === 'frameFlow' && message.version === 1) {
+            counts.enabled = true;
+            flushFrameAck();
+            return;
+          }
           if (message.type === 'pong') {
             if (ping?.id === message.id) {
               setLatency(Math.round(performance.now() - ping.sent));
@@ -169,8 +204,16 @@ export function useRemoteSession({ onMessage, enabled = true, authToken = null, 
           callbacks.current.onMessage?.(message);
           return;
         }
+        // Every binary message advances delivery, even if decoding skips its frame.
+        const sequence = ++counts.received;
+        scheduleFrameAck();
         const packet = webpFrame(event.data);
         if (!packet) return;
+        packet.onPaint = () => {
+          if (feedback !== counts || sequence <= counts.displayed) return;
+          counts.displayed = sequence;
+          scheduleFrameAck();
+        };
         frames.packet = packet;
         frames.listener?.(packet);
       };
@@ -187,11 +230,13 @@ export function useRemoteSession({ onMessage, enabled = true, authToken = null, 
 
     window.addEventListener('online', online);
     window.addEventListener('offline', retry);
+    document.addEventListener('visibilitychange', visibilityChanged);
     void connect();
     return () => {
       active = false;
       window.removeEventListener('online', online);
       window.removeEventListener('offline', retry);
+      document.removeEventListener('visibilitychange', visibilityChanged);
       clearTimeout(retryTimer);
       clearAttempt();
     };
@@ -247,6 +292,7 @@ export function RemoteView({ tabId, frameRef, send }) {
           if (context.canvas.height !== image.height) context.canvas.height = image.height;
           context.drawImage(image, 0, 0);
           frames.drawn += 1;
+          current.onPaint?.();
           rendered.current = true;
         }
         image.close();
@@ -256,20 +302,13 @@ export function RemoteView({ tabId, frameRef, send }) {
 
     frames.listener = receive;
     void receive(frames.packet);
-    const observer = new ResizeObserver(([entry]) => {
-      const width = Math.round(entry.contentRect.width);
-      const height = Math.round(entry.contentRect.height);
-      if (width > 0 && height > 0) send({ type: 'resize', tabId, width, height });
-    });
-    observer.observe(surface.current);
     return () => {
       mounted = false;
-      observer.disconnect();
       if (frames.listener === receive) frames.listener = null;
       cancelAnimationFrame(move.current.id);
       cancelAnimationFrame(scroll.current.id);
     };
-  }, [tabId, frameRef, send]);
+  }, [tabId, frameRef]);
 
   function coordinates(event) {
     const element = canvas.current;

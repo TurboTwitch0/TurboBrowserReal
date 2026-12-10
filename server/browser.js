@@ -6,8 +6,9 @@ const CHROMIUM_ERROR_DOCUMENT = 'chrome-error://chromewebdata/';
 const BLOCKED_NAVIGATION = 'Orbit opens HTTP and HTTPS pages. This address was blocked.';
 const MAX_TABS = 15;
 const MAX_TEXT = 64 * 1024;
-const MAX_JPEG_BYTES = 6 * 1024 * 1024;
+const MAX_FRAME_BYTES = 6 * 1024 * 1024;
 const MAX_PIXELS = 1920 * 1200;
+const SNAPSHOT_DELAY_MS = 175;
 const STREAM_DEFAULTS = { fps: 24, quality: 70, drop: false };
 const NAVIGATION_OPTIONS = { waitUntil: 'domcontentloaded', timeout: 30_000 };
 const BUTTONS = new Set(['left', 'middle', 'right']);
@@ -66,37 +67,49 @@ function isProxyFailure(response) {
   return response?.url().startsWith('http:') && Boolean(response.headers()['x-orbit-proxy-error']);
 }
 
-async function readFavicon(page) {
-  const icon = await page.evaluate(async () => {
+function isWebp(data) {
+  if (typeof data !== 'string' || data.length < 16 || !data.startsWith('UklGR')) return false;
+  const header = Buffer.from(data.slice(0, 16), 'base64');
+  return header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP';
+}
+
+async function readFavicon(page, previousKey) {
+  const result = await page.evaluate(async (previous) => {
     const maxBytes = 24 * 1024;
     const link = document.querySelector('link[rel~="icon"]');
     const url = new URL(link?.href || '/favicon.ico', location.href);
-    if (url.protocol === 'data:') return url.href;
-    if (url.origin !== location.origin) return '';
-    const response = await fetch(url, { signal: AbortSignal.timeout(2500), redirect: 'error' });
-    const mime = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() || '';
-    if (!response.ok || !/^image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon)$/.test(mime)) {
-      await response.body?.cancel();
-      return '';
-    }
-    if (!response.body || Number(response.headers.get('content-length')) > maxBytes) {
-      await response.body?.cancel();
-      return '';
-    }
-    const reader = response.body.getReader();
-    let bytes = '';
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) return `data:${mime};base64,${btoa(bytes)}`;
-        if (bytes.length + chunk.value.length > maxBytes) return '';
-        bytes += String.fromCharCode(...chunk.value);
+    if (url.protocol === 'data:') return { key: '', icon: url.href.slice(0, 33_000) };
+    if (url.origin !== location.origin || url.href.length > 8_192) return { key: '', icon: '' };
+    const key = `${performance.timeOrigin}\0${url.href}`;
+    if (key === previous) return { key };
+    const icon = await (async () => {
+      const response = await fetch(url, { signal: AbortSignal.timeout(2500), redirect: 'error' });
+      const mime = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() || '';
+      if (!response.ok || !/^image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon)$/.test(mime)) {
+        await response.body?.cancel();
+        return '';
       }
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-  }).catch(() => '');
-  return typeof icon === 'string' && icon.length < 33_000 && ICON_DATA.test(icon) ? icon : '';
+      if (!response.body || Number(response.headers.get('content-length')) > maxBytes) {
+        await response.body?.cancel();
+        return '';
+      }
+      const reader = response.body.getReader();
+      let bytes = '';
+      try {
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) return `data:${mime};base64,${btoa(bytes)}`;
+          if (bytes.length + chunk.value.length > maxBytes) return '';
+          bytes += String.fromCharCode(...chunk.value);
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+    })().catch(() => '');
+    return { key, icon };
+  }, previousKey).catch(() => null);
+  if (!result || result.icon === undefined) return result;
+  return { key: result.key, icon: result.icon.length < 33_000 && ICON_DATA.test(result.icon) ? result.icon : '' };
 }
 
 async function readSelection(frame, cut) {
@@ -147,6 +160,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   let pendingFrame = null;
   let encoding = false;
   let encodeTimer = null;
+  let snapshotTimer = null;
   let lastEncodedAt = -Infinity;
 
   function publish() {
@@ -199,6 +213,8 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     lastEncodedAt = -Infinity;
     clearTimeout(encodeTimer);
     encodeTimer = null;
+    clearTimeout(snapshotTimer);
+    snapshotTimer = null;
   }
 
   function pumpFrames() {
@@ -214,20 +230,22 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
       encodeTimer.unref?.();
       return;
     }
-    const { tab, jpeg, epoch } = pendingFrame;
+    const frame = pendingFrame;
+    const { tab, data, webp, epoch } = frame;
     pendingFrame = null;
     if (epoch !== streamEpoch || !canCapture(tab)) return;
     encoding = true;
     lastEncodedAt = now;
-    const input = typeof jpeg === 'string' ? Buffer.from(jpeg, 'base64') : jpeg;
-    void sharp(input, { limitInputPixels: MAX_PIXELS })
+    const input = typeof data === 'string' ? Buffer.from(data, 'base64') : data;
+    const image = webp ? Promise.resolve(input) : sharp(input, { limitInputPixels: MAX_PIXELS })
       .timeout({ seconds: 2 })
-      .webp({ quality: budget.quality, effort: 1 })
-      .toBuffer()
+      .webp({ quality: budget.quality, effort: 0 })
+      .toBuffer();
+    void image
       .then((bytes) => {
         if (epoch !== streamEpoch || !canCapture(tab)) return;
         if (!streamBudget().drop) send(Buffer.concat([tab.framePrefix, bytes]));
-        else if (!pendingFrame) pendingFrame = { tab, jpeg, epoch };
+        else if (!pendingFrame) pendingFrame = frame;
       })
       .catch(() => {})
       .finally(() => {
@@ -236,12 +254,13 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
       });
   }
 
-  function queueFrame(tab, jpeg) {
+  function queueFrame(tab, data, webp = false) {
     if (!canCapture(tab)) return;
-    const maxLength = typeof jpeg === 'string' ? Math.ceil(MAX_JPEG_BYTES * 4 / 3) : MAX_JPEG_BYTES;
-    if (!jpeg || jpeg.length > maxLength) return;
+    const maxLength = typeof data === 'string' ? Math.ceil(MAX_FRAME_BYTES * 4 / 3) : MAX_FRAME_BYTES;
+    if (!data || data.length > maxLength) return;
+    tab.lastFrameEpoch = streamEpoch;
     tab.frameNumber++;
-    pendingFrame = { tab, jpeg, epoch: streamEpoch };
+    pendingFrame = { tab, data, webp, epoch: streamEpoch };
     pumpFrames();
   }
 
@@ -251,13 +270,31 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     const previousFrame = tab.frameNumber;
     const epoch = streamEpoch;
     try {
-      const image = await tab.page.screenshot({ type: 'jpeg', quality: 86, timeout: 4_000 });
-      if (epoch === streamEpoch && previousFrame === tab.frameNumber) queueFrame(tab, image);
+      const nativeImage = await within(tab.client.send('Page.captureScreenshot', {
+        format: 'webp', quality: streamBudget().quality, optimizeForSpeed: true,
+      }).catch(() => null), 2_000);
+      if (epoch !== streamEpoch || previousFrame !== tab.frameNumber) return;
+      if (isWebp(nativeImage?.data)) queueFrame(tab, nativeImage.data, true);
+      else {
+        const image = await tab.page.screenshot({ type: 'jpeg', quality: 86, timeout: 2_000 });
+        if (epoch === streamEpoch && previousFrame === tab.frameNumber) queueFrame(tab, image);
+      }
     } catch {
       // A navigation or tab close can interrupt a capture. The next frame will replace it.
     } finally {
       tab.screenshotPending = false;
+      if (epoch !== streamEpoch) scheduleSnapshot(tab);
     }
+  }
+
+  function scheduleSnapshot(tab) {
+    if (snapshotTimer || !canCapture(tab) || tab.lastFrameEpoch === streamEpoch) return;
+    const epoch = streamEpoch;
+    snapshotTimer = setTimeout(() => {
+      snapshotTimer = null;
+      if (epoch === streamEpoch && tab.lastFrameEpoch !== epoch) void stillFrame(tab);
+    }, tab.screencast ? SNAPSHOT_DELAY_MS : 0);
+    snapshotTimer.unref?.();
   }
 
   function syncCapture(snapshot = false) {
@@ -279,23 +316,28 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
             // Fall back to viewport screenshots when this Chromium build lacks screencast.
             target.screencast = false;
           }
-          void stillFrame(target);
+          scheduleSnapshot(target);
         }
       } else if (snapshot && target) {
-        void stillFrame(target);
+        scheduleSnapshot(target);
       }
     });
     return captureQueue;
   }
 
   function updateFavicon(tab) {
-    const location = tab.url;
-    if (!location || tab.faviconFor === location || tab.page.isClosed()) return;
-    tab.faviconFor = location;
-    void readFavicon(tab.page).then((data) => {
-      if (tab.url !== location || !tabs.has(tab.id)) return;
-      tab.icon = data;
+    const revision = tab.locationRevision;
+    if (!tab.url || tab.error || tab.faviconFor === revision || tab.faviconPending || tab.page.isClosed()) return;
+    tab.faviconFor = revision;
+    tab.faviconPending = true;
+    void readFavicon(tab.page, tab.faviconKey ?? '').then((result) => {
+      if (!result || tab.locationRevision !== revision || !tabs.has(tab.id)) return;
+      tab.faviconKey = result.key;
+      if (result.icon !== undefined) tab.icon = result.icon;
       publish();
+    }).finally(() => {
+      tab.faviconPending = false;
+      if (tab.locationRevision !== revision && !tab.loading) updateFavicon(tab);
     });
   }
 
@@ -304,18 +346,14 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     tab.metadataPending = true;
     const url = tab.url;
     try {
-      const [title, history] = await Promise.all([
-        url && !tab.error ? tab.page.title().catch(() => '') : '',
-        tab.client.send('Page.getNavigationHistory').catch(() => null),
-      ]);
-      if (tab.url === url && tabs.has(tab.id)) {
-        if (url && title.trim()) tab.title = title.trim().slice(0, 512);
-        if (history && history.currentIndex >= 0) {
-          tab.canGoBack = history.currentIndex > 0;
-          tab.canGoForward = history.currentIndex + 1 < history.entries.length;
-        }
-        publish();
-      }
+      const history = await tab.client.send('Page.getNavigationHistory').catch(() => null);
+      if (!history || history.currentIndex < 0 || tab.url !== url || !tabs.has(tab.id)) return;
+      const current = history.entries[history.currentIndex];
+      const title = current?.title?.trim();
+      if (url && !tab.error && current?.url === url && title) tab.title = title.slice(0, 512);
+      tab.canGoBack = history.currentIndex > 0;
+      tab.canGoForward = history.currentIndex + 1 < history.entries.length;
+      publish();
     } finally {
       tab.metadataPending = false;
     }
@@ -348,12 +386,16 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     if (tab.id === activeTabId) resetFrames();
     const recovering = location === HUB && tab.blockedRecovery === tab.revision;
     tab.blockedRecovery = null;
+    tab.locationRevision++;
     const url = location === HUB ? '' : location;
     if (url !== tab.url) {
-      tab.icon = '';
-      tab.faviconFor = '';
+      if (!url || !tab.url || new URL(url).origin !== new URL(tab.url).origin) {
+        tab.icon = '';
+        tab.faviconKey = '';
+      }
       tab.title = url ? new URL(url).hostname : 'New Tab';
     }
+    tab.pointer = null;
     tab.url = url;
     tab.pending = null;
     tab.error = recovering ? BLOCKED_NAVIGATION : '';
@@ -414,8 +456,9 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
       id, page, client, url, pending: null,
       title: url ? new URL(url).hostname : 'New Tab',
       icon: '', error: '', loading: Boolean(url), canGoBack: false, canGoForward: false,
-      revision: 0, frameNumber: 0, faviconFor: '',
+      revision: 0, locationRevision: 0, frameNumber: 0, faviconFor: -1,
       screenshotPending: false, screencast: false, metadataPending: false,
+      lastFrameEpoch: -1,
       framePrefix: Buffer.from(`${id}\0`),
       ...(page.viewportSize() ?? { width: 0, height: 0 }),
       keys: new Map(), buttons: new Set(), syntheticModifiers: new Set(),
@@ -590,7 +633,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     const historyButton = button === 'back' || button === 'forward';
     if (message.action !== 'move' && !historyButton && !BUTTONS.has(button)) return;
     await syncModifiers(tab, message.modifiers);
-    await tab.page.mouse.move(x, y);
+    await movePointer(tab, x, y);
     if (message.action === 'move') return;
     if (historyButton) {
       if (message.action === 'up') {
@@ -615,13 +658,19 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     await syncModifiers(tab, message.modifiers);
     const x = finiteBetween(message.x, 0, viewport.width - 1);
     const y = finiteBetween(message.y, 0, viewport.height - 1);
-    if (x !== null && y !== null) await tab.page.mouse.move(x, y);
+    if (x !== null && y !== null) await movePointer(tab, x, y);
     const deltaX = finiteBetween(message.deltaX, -4_000, 4_000) ?? 0;
     const deltaY = finiteBetween(message.deltaY, -4_000, 4_000) ?? 0;
     if (deltaX || deltaY) {
       await tab.page.mouse.wheel(deltaX, deltaY);
       activity();
     }
+  }
+
+  async function movePointer(tab, x, y) {
+    if (tab.pointer?.x === x && tab.pointer?.y === y) return;
+    await tab.page.mouse.move(x, y);
+    tab.pointer = { x, y };
   }
 
   async function key(tab, message) {
