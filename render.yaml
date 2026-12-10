@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: orbit-browser-engine
+    runtime: docker
+    repo: https://github.com/TurboTwitch0/TurboBrowserReal
+    branch: main
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: ORBIT_ORIGIN
+        value: https://universalbrowser.vercel.app
+      - key: ORBIT_ACCESS_TOKEN
+        generateValue: true
+      - key: ORBIT_CHROMIUM_SANDBOX
+        value: "1"
+      - key: ORBIT_MAX_SESSIONS
+        value: "1"
