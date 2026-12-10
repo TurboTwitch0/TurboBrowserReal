@@ -35,11 +35,14 @@ Vite exposes these build settings to the viewer. Keep credentials in the contain
 │   ├── browser.js
 │   ├── egress.js
 │   ├── index.js
-│   └── scratch.js
+│   ├── scratch.js
+│   └── stream-budget.js
 ├── test/
 │   ├── browser.test.js
+│   ├── capture.test.js
 │   ├── egress.test.js
-│   └── scratch.test.js
+│   ├── scratch.test.js
+│   └── stream-budget.test.js
 └── web/
     ├── index.html
     └── src/
@@ -112,7 +115,8 @@ In Vercel, import the repository with the repository root as the **Root Director
 - The viewer reads `/api/config`, then sends the access token to `POST /api/login` over HTTPS. A successful response gives the viewer a signed one-hour bearer token held in memory. Reloading the viewer or signing out clears its in-memory credential.
 - Opening or reconnecting a WebSocket requires a fresh ticket from `POST /api/session-ticket`. The ticket expires after 30 seconds and is consumed once. The browser offers `orbit.v1` and the ticket as WebSocket subprotocols. The server selects `orbit.v1`. Configure ingress logging to omit authorization and WebSocket subprotocol headers and login bodies.
 - The proxy validates all DNS answers before opening a connection to a numeric public address. A redirect that opens a new connection goes through the same checks. A redirect within an existing HTTPS tunnel remains on its pinned peer. Browsing is limited to standard web ports 80 and 443. Production uses direct, validated egress. Chromium service workers are disabled so navigation interception remains effective.
-- The worker encodes streamed frames as WebP. When Chromium does not deliver the first frame promptly, Orbit requests a still image and uses native WebP capture when supported. At low send-buffer pressure it targets up to 24 FPS. At higher pressure it lowers quality and cadence, then drops frames. Only one encode runs per session, with the latest waiting frame retained. The viewer reports received and painted frames. The worker reduces encoding quality and frame rate if painting falls behind, and allows at most five frames awaiting receipt from a viewer that supports this feedback. The viewer displays measured round-trip latency and painted FPS. An idle page can show zero FPS.
+- Chromium renders each tab at a device scale factor of 1. Large viewports fit within 1280 × 720. The viewer maps input back to the remote viewport when the image is scaled or letterboxed.
+- The worker requests WebP from Chromium at quality 60. Older Chromium builds can supply JPEG for conversion to WebP in the worker. The stream targets up to 24 FPS. Under pressure it lowers quality as far as 55 and slows the cadence. When the socket already holds more than 65,536 outbound bytes, or five sent frames still await receipt from a feedback-capable viewer, the worker pauses video sends. Control messages can still pass. When the viewer catches up, native WebP capture resumes with the current viewport. The status indicator reports application round-trip time and painted FPS. An unchanged page can show zero FPS.
 - A transient disconnect triggers retries with exponential backoff and jitter. A new socket creates a fresh remote Chromium context. Bookmarks, history, shortcuts, settings, and open local tools survive reconnection. Remote tabs, page logins and downloads end with their context. An idle session requires an explicit reconnect.
 - Limits include 15 tabs per context, a 30-minute inactivity timeout and 64 KiB incoming messages. The engine limits sign-ins, ticket issuance, upgrades and messages per IP. Each session can retain eight downloads totalling 40 MiB, with a 20 MiB limit per completed file and a 15-minute retrieval window. Retrieval requires the owning session's bearer.
 - Remote audio, protected media, cameras and hardware-backed sign-in remain outside this viewport stream. Host browsers may reserve keyboard shortcuts. Remote page accessibility is limited by the canvas-based viewer.
@@ -123,4 +127,5 @@ In Vercel, import the repository with the repository root as the **Root Director
 2. With both Vite endpoint variables set, run `npm run build:vercel`. Check that `dist/index.html` contains the intended HTTPS and WSS hosts. Repeat without the variables to confirm a misconfigured deployment fails to build.
 3. Start the container, request `GET /api/health`, and verify `{"ready":true}`. Sign in from the configured viewer, navigate to a permitted public HTTPS site, and confirm a rendered frame. Health alone does not exercise a renderer.
 4. On the deployed origins, confirm that sign-in and downloads work with third-party cookies disabled. Briefly interrupt the WebSocket, restore connectivity and open a saved bookmark. Check the displayed connection status, round-trip latency and FPS while interacting with the page.
-5. On a touch device, tap a link, swipe to scroll, and use the keyboard button to type into a focused remote input. Confirm swipe gestures do not also activate links.
+5. To measure streaming on your own connection, sign in, open Chrome DevTools → Network → WS → `/ws` → Messages, and scroll a static page. Compare the lengths and timestamps of the incoming binary frames during scrolling and after the last visible change. The round-trip indicator measures the direct connection between the viewer and the worker. Server processing and network travel both contribute to the delay before a changed frame appears.
+6. On a touch device, tap a link, swipe to scroll, and use the keyboard button to type into a focused remote input. Confirm swipe gestures do not also activate links.

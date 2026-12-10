@@ -33,7 +33,26 @@ function fixture(request, response) {
   const { pathname, searchParams } = new URL(request.url, 'http://fixture');
   if (pathname === '/first-layout') {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    response.end('<!doctype html><title>Layout</title><script>document.title = "First layout " + innerWidth + "x" + innerHeight;</script>');
+    response.end(`<!doctype html>
+      <title>Layout</title>
+      <body style="height:1800px;background:#a03134">
+        <button style="position:fixed;left:200px;top:160px;width:90px;height:45px">Touch target</button>
+        <a style="position:fixed;left:160px;top:350px;width:90px;height:45px;background:white" href="/beta">Swipe target</a>
+        <script>
+          document.title = 'First layout ' + innerWidth + 'x' + innerHeight + ' at DPR ' + devicePixelRatio;
+          document.querySelector('button').addEventListener('click', (event) => {
+            document.title = 'Tapped ' + event.clientX + 'x' + event.clientY;
+          });
+          let wheel = '';
+          addEventListener('wheel', (event) => {
+            wheel = 'Wheel ' + event.clientX + 'x' + event.clientY + ' delta ' + Math.round(event.deltaY);
+            document.title = wheel + ' scroll ' + Math.round(scrollY);
+          }, { passive: true });
+          addEventListener('scroll', () => {
+            if (wheel) document.title = wheel + ' scroll ' + Math.round(scrollY);
+          });
+        </script>
+      </body>`);
     return;
   }
   if (pathname === '/redirect') {
@@ -67,6 +86,33 @@ function fixture(request, response) {
         </script>
       </body>
     </html>`);
+}
+
+async function canvasPoint(page, remoteX, remoteY) {
+  return page.locator(canvasSelector).evaluate((canvas, { x, y }) => {
+    const rect = canvas.getBoundingClientRect();
+    const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+    return {
+      x: rect.left + (rect.width - canvas.width * scale) / 2 + x * scale,
+      y: rect.top + (rect.height - canvas.height * scale) / 2 + y * scale,
+      scale,
+    };
+  }, { x: remoteX, y: remoteY });
+}
+
+async function waitForFirstLayout(page) {
+  const title = /^First layout (\d+)x(\d+) at DPR 1$/;
+  const tab = page.getByRole('tab', { name: title });
+  await tab.waitFor({ timeout: 8_000 });
+  const [, widthText, heightText] = (await tab.textContent()).match(title);
+  const [width, height] = [Number(widthText), Number(heightText)];
+  await page.waitForFunction(({ selector, width, height }) => {
+    const canvas = document.querySelector(selector);
+    if (!(canvas instanceof HTMLCanvasElement) || canvas.width !== width || canvas.height !== height) return false;
+    const pixel = canvas.getContext('2d').getImageData(width - 5, height - 5, 1, 1).data;
+    return pixel[0] > 110 && pixel[1] < 75 && pixel[2] < 80;
+  }, { selector: canvasSelector, width, height }, { timeout: 8_000 });
+  return [width, height];
 }
 
 async function startOrbit(t, targetPort, environment = {}) {
@@ -317,7 +363,9 @@ test('Orbit runs real browser tabs and forwards interaction from its React inter
       chromiumSandbox: false,
     });
     t.after(() => browser.close());
-    const page = await browser.newPage({ viewport: { width: 1250, height: 850 } });
+    const page = await browser.newPage({
+      viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 2.5,
+    });
     let sockets;
     await page.routeWebSocket(/\/ws$/, (route) => {
       sockets = [route, route.connectToServer()];
@@ -325,10 +373,31 @@ test('Orbit runs real browser tabs and forwards interaction from its React inter
     await page.goto(origin);
     await page.getByRole('heading', { name: 'Orbit Hub' }).waitFor();
     const address = page.getByRole('textbox', { name: 'Address and search' }).or(page.getByRole('combobox', { name: 'Address and search' }));
-    const surface = await page.locator('#orbit-surface').evaluate((el) => [el.clientWidth, el.clientHeight]);
+    const [surfaceWidth, surfaceHeight] = await page.locator('#orbit-surface').evaluate((el) => [el.clientWidth, el.clientHeight]);
     await address.fill(`${siteOrigin}/first-layout`);
     await address.press('Enter');
-    await page.getByRole('tab', { name: 'First layout ' + surface.join('x') }).waitFor({ timeout: 8_000 });
+    const [width, height] = await waitForFirstLayout(page);
+    assert.equal(await page.evaluate(() => devicePixelRatio), 2.5);
+    assert.equal(width, 1280);
+    assert.ok(height <= 720 && Math.abs(height - surfaceHeight * width / surfaceWidth) <= 1);
+
+    const wheel = await canvasPoint(page, 200, 250);
+    await page.locator(canvasSelector).evaluate((canvas) => {
+      canvas.addEventListener('wheel', (event) => {
+        canvas.dataset.wheelSample = JSON.stringify({ delta: event.deltaY, mode: event.deltaMode });
+      }, { once: true });
+    });
+    await page.mouse.move(wheel.x, wheel.y);
+    await page.mouse.wheel(0, 120);
+    const wheelTitle = /^Wheel (\d+)x(\d+) delta (\d+) scroll [1-9]\d*$/;
+    const wheelTab = page.getByRole('tab', { name: wheelTitle });
+    await wheelTab.waitFor({ timeout: 8_000 });
+    const [, wheelX, wheelY, delta] = (await wheelTab.textContent()).match(wheelTitle).map(Number);
+    const sample = JSON.parse(await page.locator(canvasSelector).getAttribute('data-wheel-sample'));
+    assert.equal(sample.mode, 0);
+    const expectedDelta = sample.delta / wheel.scale;
+    assert.ok(Math.abs(wheelX - 200) <= 1 && Math.abs(wheelY - 250) <= 1);
+    assert.ok(Math.abs(delta - expectedDelta) <= 1, `Wheel delta ${delta}, expected ${expectedDelta}`);
     await address.fill(`${siteOrigin}/alpha`);
     await address.press('Enter');
     await page.getByRole('tab', { name: 'Alpha fixture' }).waitFor();
@@ -340,14 +409,7 @@ test('Orbit runs real browser tabs and forwards interaction from its React inter
       return pixel[0] > 110 && pixel[1] < 75 && pixel[2] < 80 && pixel[3] === 255;
     }, canvasSelector);
 
-    const point = await page.locator(canvasSelector).evaluate((canvas) => {
-      const rect = canvas.getBoundingClientRect();
-      const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
-      return {
-        x: rect.left + (rect.width - canvas.width * scale) / 2 + 90 * scale,
-        y: rect.top + (rect.height - canvas.height * scale) / 2 + 90 * scale,
-      };
-    });
+    const point = await canvasPoint(page, 90, 90);
     await page.mouse.click(point.x, point.y);
     await page.keyboard.type('orbit');
     try {
@@ -385,6 +447,73 @@ test('Orbit runs real browser tabs and forwards interaction from its React inter
     await page.getByRole('button', { name: 'Open quick tools' }).click();
     await page.locator('aside').getByRole('button', { name: /^Typed orbit/ }).click();
     await page.getByRole('tab', { name: 'Alpha fixture' }).waitFor();
+  });
+
+  await t.test('maps touches through letterboxing in a tall, high-DPR viewer', async (t) => {
+    const browser = await chromium.launch({
+      executablePath: process.env.ORBIT_CHROMIUM_EXECUTABLE || undefined,
+      chromiumSandbox: false,
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({
+      viewport: { width: 375, height: 1200 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true,
+    });
+    const initialResize = Promise.withResolvers();
+    let attemptedURL;
+    let touches = 0;
+    page.on('websocket', (socket) => socket.on('framesent', ({ payload }) => {
+      if (typeof payload !== 'string') return;
+      const message = JSON.parse(payload);
+      if (message.type === 'resize') initialResize.resolve(message);
+      if (message.type === 'navigate') attemptedURL = message.url;
+      if (message.type === 'mouse' && message.action === 'down') touches++;
+    }));
+    await page.goto(origin);
+    await page.locator('.connection[data-status="connected"]').waitFor({ timeout: 8_000 });
+    const resize = await Promise.race([initialResize.promise, delay(8_000, null, { ref: false })]);
+    assert.ok(resize, 'The mobile viewer did not send its initial viewport to the worker.');
+    const address = page.getByRole('combobox', { name: 'Address and search' });
+    await address.fill(`${siteOrigin}/first-layout`);
+    assert.equal(await address.inputValue(), `${siteOrigin}/first-layout`);
+    await address.press('Enter');
+    let dimensions;
+    try {
+      dimensions = await waitForFirstLayout(page);
+    } catch (error) {
+      const titles = await page.getByRole('tab').allTextContents();
+      t.diagnostic(`Mobile viewport failed: ${JSON.stringify({ resize, attemptedURL, titles })}`);
+      throw error;
+    }
+    assert.equal(await page.evaluate(() => devicePixelRatio), 3);
+    assert.deepEqual(dimensions, [320, 720]);
+
+    const imageTop = await canvasPoint(page, 0, 0);
+    const bounds = await page.locator(canvasSelector).boundingBox();
+    assert.ok(imageTop.y - bounds.y > 10);
+    await page.touchscreen.tap(bounds.x + 15, bounds.y + 5);
+    const tap = await canvasPoint(page, 245, 180);
+    await page.touchscreen.tap(tap.x, tap.y);
+    const tapTitle = /^Tapped (\d+)x(\d+)$/;
+    const tapTab = page.getByRole('tab', { name: tapTitle });
+    await tapTab.waitFor({ timeout: 8_000 });
+    const [, tapX, tapY] = (await tapTab.textContent()).match(tapTitle).map(Number);
+    assert.ok(Math.abs(tapX - 245) <= 1 && Math.abs(tapY - 180) <= 1);
+    assert.equal(touches, 1);
+
+    const start = await canvasPoint(page, 205, 370);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart', touchPoints: [{ x: start.x, y: start.y }],
+    });
+    for (const offset of [35, 70, 105, 140]) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove', touchPoints: [{ x: start.x, y: start.y - offset }],
+      });
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.getByRole('tab', { name: /^Wheel .* scroll [1-9]\d*$/ }).waitFor({ timeout: 8_000 });
+    assert.equal(touches, 1);
+    assert.equal(await address.inputValue(), `${siteOrigin}/first-layout`);
   });
 
   await t.test('offers the original search on the device after a verification redirect', async (t) => {

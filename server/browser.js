@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
+import { captureBudget } from './stream-budget.js';
 
 const HUB = 'about:blank#orbit';
 const CHROMIUM_ERROR_DOCUMENT = 'chrome-error://chromewebdata/';
@@ -7,9 +8,12 @@ const BLOCKED_NAVIGATION = 'Orbit opens HTTP and HTTPS pages. This address was b
 const MAX_TABS = 15;
 const MAX_TEXT = 64 * 1024;
 const MAX_FRAME_BYTES = 6 * 1024 * 1024;
-const MAX_PIXELS = 1920 * 1200;
+const MAX_VIEWPORT = { width: 1280, height: 720 };
+const MIN_VIEWPORT = { width: 320, height: 200 };
+const MAX_PIXELS = MAX_VIEWPORT.width * MAX_VIEWPORT.height;
 const SNAPSHOT_DELAY_MS = 175;
-const STREAM_DEFAULTS = { fps: 24, quality: 70, drop: false };
+const NATIVE_FRAME_TIMEOUT_MS = 1_800;
+const STREAM_DEFAULTS = captureBudget();
 const NAVIGATION_OPTIONS = { waitUntil: 'domcontentloaded', timeout: 30_000 };
 const BUTTONS = new Set(['left', 'middle', 'right']);
 const MODIFIERS = { Alt: 'alt', Control: 'control', Meta: 'meta', Shift: 'shift' };
@@ -36,6 +40,19 @@ function finiteBetween(value, min, max) {
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.max(min, Math.min(max, value))
     : null;
+}
+
+function fittedViewport(width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  const maximumScale = Math.min(MAX_VIEWPORT.width / w, MAX_VIEWPORT.height / h);
+  const minimumScale = Math.max(MIN_VIEWPORT.width / w, MIN_VIEWPORT.height / h);
+  const scale = Math.min(maximumScale, Math.max(1, minimumScale));
+  return {
+    width: finiteBetween(Math.round(w * scale), MIN_VIEWPORT.width, MAX_VIEWPORT.width),
+    height: finiteBetween(Math.round(h * scale), MIN_VIEWPORT.height, MAX_VIEWPORT.height),
+  };
 }
 
 async function within(operation, milliseconds) {
@@ -138,9 +155,10 @@ async function pasteEvent(frame, text) {
 }
 
 export async function createBrowserSession({ browser, send, browserProxy, onDownload, getStreamBudget, onActivity }) {
-  let viewport = { width: 1280, height: 720 };
+  let viewport = { ...MAX_VIEWPORT };
   const context = await browser.newContext({
     viewport,
+    deviceScaleFactor: 1,
     ...(browserProxy ? { proxy: browserProxy } : {}),
     acceptDownloads: true,
     serviceWorkers: 'block',
@@ -158,9 +176,15 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   let inactiveMetadataIndex = 0;
   let streamEpoch = 0;
   let pendingFrame = null;
+  let lastFramePayload = null;
   let encoding = false;
   let encodeTimer = null;
   let snapshotTimer = null;
+  let nativeWebpAvailable = true;
+  let nativeFrameTimer = null;
+  let pausedNativeTab = null;
+  let recoveryCapture = null;
+  let earliestSourceTime = -Infinity;
   let lastEncodedAt = -Infinity;
 
   function publish() {
@@ -197,7 +221,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     const budget = getStreamBudget?.() ?? STREAM_DEFAULTS;
     return {
       fps: finiteBetween(budget.fps, 1, 30) ?? STREAM_DEFAULTS.fps,
-      quality: Math.round(finiteBetween(budget.quality, 25, 90) ?? STREAM_DEFAULTS.quality),
+      quality: Math.round(finiteBetween(budget.quality, 55, 65) ?? STREAM_DEFAULTS.quality),
       drop: budget.drop === true,
     };
   }
@@ -210,6 +234,10 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   function resetFrames() {
     streamEpoch++;
     pendingFrame = null;
+    lastFramePayload = null;
+    pausedNativeTab = null;
+    recoveryCapture = null;
+    earliestSourceTime = -Infinity;
     lastEncodedAt = -Infinity;
     clearTimeout(encodeTimer);
     encodeTimer = null;
@@ -217,12 +245,44 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     snapshotTimer = null;
   }
 
+  function markNativePause(tab) {
+    if (tab?.screencast === 'webp' && canCapture(tab)) pausedNativeTab = tab;
+  }
+
+  function refreshAfterPause() {
+    if (!pausedNativeTab) return false;
+    const tab = pausedNativeTab;
+    pausedNativeTab = null;
+    if (tab.screencast !== 'webp' || !canCapture(tab)) return false;
+
+    // Chromium may still be holding a newer paint than any frame queued here.
+    // Resume with a fresh viewport before accepting older in-flight source frames.
+    resetFrames();
+    earliestSourceTime = Date.now() / 1000;
+    const capture = { tab, latest: null };
+    recoveryCapture = capture;
+    void captureSnapshot(tab).then((snapshot) => finishRecovery(capture, snapshot))
+      .catch(() => finishRecovery(capture, null));
+    return true;
+  }
+
+  function finishRecovery(capture, snapshot) {
+    if (recoveryCapture !== capture) return;
+    recoveryCapture = null;
+    if (!canCapture(capture.tab)) return;
+    const frame = capture.latest ?? snapshot;
+    if (frame) queueFrame(capture.tab, frame.data, frame.webp);
+    else scheduleSnapshot(capture.tab);
+  }
+
   function pumpFrames() {
-    if (encoding || encodeTimer || !pendingFrame || closed) return;
+    if (encoding || encodeTimer || recoveryCapture || !pendingFrame || closed) return;
     const budget = streamBudget();
+    if (!budget.drop && refreshAfterPause()) return;
     const now = performance.now();
     const delay = lastEncodedAt + 1000 / budget.fps - now;
     if (budget.drop || delay > 0) {
+      if (budget.drop) markNativePause(pendingFrame.tab);
       encodeTimer = setTimeout(() => {
         encodeTimer = null;
         pumpFrames();
@@ -244,8 +304,12 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     void image
       .then((bytes) => {
         if (epoch !== streamEpoch || !canCapture(tab)) return;
-        if (!streamBudget().drop) send(Buffer.concat([tab.framePrefix, bytes]));
-        else if (!pendingFrame) pendingFrame = frame;
+        if (!streamBudget().drop) {
+          if (!refreshAfterPause()) send(Buffer.concat([tab.framePrefix, bytes]));
+        } else {
+          markNativePause(tab);
+          if (!pendingFrame) pendingFrame = frame;
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -257,28 +321,30 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   function queueFrame(tab, data, webp = false) {
     if (!canCapture(tab)) return;
     const maxLength = typeof data === 'string' ? Math.ceil(MAX_FRAME_BYTES * 4 / 3) : MAX_FRAME_BYTES;
-    if (!data || data.length > maxLength) return;
+    if (!data || data.length > maxLength || data === lastFramePayload) return;
+    lastFramePayload = data;
     tab.lastFrameEpoch = streamEpoch;
     tab.frameNumber++;
     pendingFrame = { tab, data, webp, epoch: streamEpoch };
     pumpFrames();
   }
 
+  async function captureSnapshot(tab) {
+    const nativeImage = await within(tab.client.send('Page.captureScreenshot', {
+      format: 'webp', quality: streamBudget().quality, optimizeForSpeed: true,
+    }).catch(() => null), 2_000);
+    if (isWebp(nativeImage?.data)) return { data: nativeImage.data, webp: true };
+    return { data: await tab.page.screenshot({ type: 'jpeg', quality: 86, timeout: 2_000 }), webp: false };
+  }
+
   async function stillFrame(tab) {
-    if (tab.screenshotPending || !canCapture(tab) || streamBudget().drop) return;
+    if (tab.screenshotPending || recoveryCapture || !canCapture(tab) || streamBudget().drop) return;
     tab.screenshotPending = true;
     const previousFrame = tab.frameNumber;
     const epoch = streamEpoch;
     try {
-      const nativeImage = await within(tab.client.send('Page.captureScreenshot', {
-        format: 'webp', quality: streamBudget().quality, optimizeForSpeed: true,
-      }).catch(() => null), 2_000);
-      if (epoch !== streamEpoch || previousFrame !== tab.frameNumber) return;
-      if (isWebp(nativeImage?.data)) queueFrame(tab, nativeImage.data, true);
-      else {
-        const image = await tab.page.screenshot({ type: 'jpeg', quality: 86, timeout: 2_000 });
-        if (epoch === streamEpoch && previousFrame === tab.frameNumber) queueFrame(tab, image);
-      }
+      const snapshot = await captureSnapshot(tab);
+      if (epoch === streamEpoch && previousFrame === tab.frameNumber) queueFrame(tab, snapshot.data, snapshot.webp);
     } catch {
       // A navigation or tab close can interrupt a capture. The next frame will replace it.
     } finally {
@@ -288,7 +354,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   }
 
   function scheduleSnapshot(tab) {
-    if (snapshotTimer || !canCapture(tab) || tab.lastFrameEpoch === streamEpoch) return;
+    if (snapshotTimer || recoveryCapture || !canCapture(tab) || tab.lastFrameEpoch === streamEpoch) return;
     const epoch = streamEpoch;
     snapshotTimer = setTimeout(() => {
       snapshotTimer = null;
@@ -297,25 +363,132 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     snapshotTimer.unref?.();
   }
 
+  function clearCaptureAcks(tab) {
+    clearTimeout(tab.ackTimer);
+    tab.ackTimer = null;
+    tab.pendingAcks = 0;
+  }
+
+  function acknowledgeFrame(tab, sessionId) {
+    void tab.client.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+  }
+
+  function flushCaptureAcks(tab) {
+    if (closed || tab.screencast !== 'webp' || !tab.pendingAcks || tab.ackTimer) return;
+    const budget = streamBudget();
+    if (budget.drop) markNativePause(tab);
+    else refreshAfterPause();
+    const now = performance.now();
+    const delay = tab.lastAckAt + 1000 / budget.fps - now;
+    if (budget.drop || delay > 0) {
+      tab.ackTimer = setTimeout(() => {
+        tab.ackTimer = null;
+        flushCaptureAcks(tab);
+      }, budget.drop ? 100 : Math.ceil(delay));
+      tab.ackTimer.unref?.();
+      return;
+    }
+    tab.pendingAcks--;
+    tab.lastAckAt = now;
+    acknowledgeFrame(tab, tab.ackSessionId);
+    if (tab.pendingAcks) flushCaptureAcks(tab);
+  }
+
+  function fallBackToJpeg(tab) {
+    if (tab.screencast !== 'webp' || !nativeWebpAvailable) return;
+    nativeWebpAvailable = false;
+    tab.restartCapture = true;
+    void syncCapture();
+  }
+
+  function capturedFrame(tab, { data, sessionId, metadata }) {
+    if (!tab.screencast || sessionId <= tab.stoppedCaptureId || sessionId < tab.lastCaptureId) {
+      acknowledgeFrame(tab, sessionId);
+      return;
+    }
+    tab.lastCaptureId = sessionId;
+    const webp = isWebp(data);
+    if (tab.screencast === 'webp' && webp) {
+      tab.nativeFrameSeen = true;
+      if (tab === streamTab) clearTimeout(nativeFrameTimer);
+      if (tab.ackSessionId !== sessionId) {
+        clearCaptureAcks(tab);
+        tab.ackSessionId = sessionId;
+        tab.lastAckAt = -Infinity;
+      }
+      tab.pendingAcks++;
+      flushCaptureAcks(tab);
+    } else {
+      acknowledgeFrame(tab, sessionId);
+      if (tab.screencast === 'webp') fallBackToJpeg(tab);
+    }
+    // Chromium may complete a frame from the previous viewport while resizing.
+    if (Number.isFinite(metadata?.deviceWidth) && Math.round(metadata.deviceWidth) !== tab.width) return;
+    if (Number.isFinite(metadata?.deviceHeight) && Math.round(metadata.deviceHeight) !== tab.height) return;
+    if (!webp && !data?.startsWith('/9j/')) return;
+    const timestamp = metadata?.timestamp;
+    if (Number.isFinite(timestamp) && timestamp < earliestSourceTime) return;
+    if (earliestSourceTime !== -Infinity && !Number.isFinite(timestamp) && tab.screencast === 'webp') {
+      fallBackToJpeg(tab);
+      return;
+    }
+    if (recoveryCapture?.tab === tab) {
+      if (Number.isFinite(timestamp) && timestamp >= (recoveryCapture.latest?.timestamp ?? -Infinity)) {
+        recoveryCapture.latest = { data, webp, timestamp };
+      }
+      return;
+    }
+    queueFrame(tab, data, webp);
+  }
+
+  async function startScreencast(tab) {
+    if (nativeWebpAvailable) {
+      tab.screencast = 'webp';
+      tab.captureQuality = streamBudget().quality;
+      tab.nativeFrameSeen = false;
+      try {
+        // Recent Chromium builds accept WebP here and retain the final paint until it is acknowledged.
+        await tab.client.send('Page.startScreencast', {
+          format: 'webp', quality: tab.captureQuality,
+          maxFramesInFlight: tab.captureQuality === STREAM_DEFAULTS.quality ? 2 : 1,
+          sendLastFrame: true,
+        });
+        if (!tab.nativeFrameSeen) {
+          nativeFrameTimer = setTimeout(() => {
+            if (tab === streamTab && canCapture(tab) && !tab.nativeFrameSeen) fallBackToJpeg(tab);
+          }, NATIVE_FRAME_TIMEOUT_MS);
+          nativeFrameTimer.unref?.();
+        }
+        return;
+      } catch {
+        nativeWebpAvailable = false;
+      }
+    }
+    tab.screencast = 'jpeg';
+    try {
+      await tab.client.send('Page.startScreencast', { format: 'jpeg', quality: 86, everyNthFrame: 1 });
+    } catch {
+      tab.screencast = null;
+    }
+  }
+
   function syncCapture(snapshot = false) {
     captureQueue = captureQueue.then(async () => {
       const active = tabs.get(activeTabId);
       const target = active && canCapture(active) ? active : null;
-      if (target !== streamTab) {
+      if (target !== streamTab || target?.restartCapture) {
+        clearTimeout(nativeFrameTimer);
         if (streamTab?.screencast) {
           const oldStream = streamTab;
-          oldStream.screencast = false;
+          oldStream.screencast = null;
+          oldStream.stoppedCaptureId = oldStream.lastCaptureId;
+          clearCaptureAcks(oldStream);
           await oldStream.client.send('Page.stopScreencast').catch(() => {});
         }
         streamTab = target;
         if (target) {
-          try {
-            target.screencast = true;
-            await target.client.send('Page.startScreencast', { format: 'jpeg', quality: 86, everyNthFrame: 1 });
-          } catch {
-            // Fall back to viewport screenshots when this Chromium build lacks screencast.
-            target.screencast = false;
-          }
+          target.restartCapture = false;
+          await startScreencast(target);
           scheduleSnapshot(target);
         }
       } else if (snapshot && target) {
@@ -433,6 +606,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
 
   async function remove(tab) {
     if (!tabs.delete(tab.id) || closed) return;
+    clearCaptureAcks(tab);
     if (tab.id === activeTabId) {
       resetFrames();
       const next = Array.from(tabs.values()).at(-1);
@@ -457,7 +631,8 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
       title: url ? new URL(url).hostname : 'New Tab',
       icon: '', error: '', loading: Boolean(url), canGoBack: false, canGoForward: false,
       revision: 0, locationRevision: 0, frameNumber: 0, faviconFor: -1,
-      screenshotPending: false, screencast: false, metadataPending: false,
+      screenshotPending: false, screencast: null, metadataPending: false,
+      pendingAcks: 0, lastCaptureId: -1, stoppedCaptureId: -1,
       lastFrameEpoch: -1,
       framePrefix: Buffer.from(`${id}\0`),
       ...(page.viewportSize() ?? { width: 0, height: 0 }),
@@ -465,10 +640,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     };
     tabs.set(id, tab);
     tabsByPage.set(page, tab);
-    client.on('Page.screencastFrame', ({ data, sessionId }) => {
-      void client.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
-      if (tab.screencast) queueFrame(tab, data);
-    });
+    client.on('Page.screencastFrame', (frame) => capturedFrame(tab, frame));
     page.on('popup', (popup) => {
       if (closed || tabs.size + pendingPopups >= MAX_TABS) {
         void popup.close().catch(() => {});
@@ -796,15 +968,14 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
         publish();
         return;
       case 'resize': {
-        const width = finiteBetween(message.width, 320, 1920);
-        const height = finiteBetween(message.height, 200, 1200);
-        if (width === null || height === null || tab.id !== activeTabId) return;
-        const size = { width: Math.round(width), height: Math.round(height) };
+        const size = fittedViewport(message.width, message.height);
+        if (!size || tab.id !== activeTabId) return;
         if (size.width === viewport.width && size.height === viewport.height) return;
-        resetFrames();
+        await page.setViewportSize(size);
         viewport = size;
-        await page.setViewportSize(viewport);
-        Object.assign(tab, viewport);
+        Object.assign(tab, size);
+        tab.pointer = null;
+        resetFrames();
         void syncCapture(true);
         return;
       }
@@ -859,6 +1030,19 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     if (!tab) return;
     void readMetadata(tab);
     if (!tab.screencast) void stillFrame(tab);
+    else if (tab.screencast === 'webp' && nativeWebpAvailable) {
+      const { drop, quality } = streamBudget();
+      if (!drop && quality !== tab.captureQuality) {
+        // Require the same budget twice before restarting, so short socket bursts don't churn capture.
+        if (tab.nextCaptureQuality === quality) {
+          tab.restartCapture = true;
+          void syncCapture();
+        }
+        tab.nextCaptureQuality = quality;
+      } else {
+        tab.nextCaptureQuality = null;
+      }
+    }
     const inactive = Array.from(tabs.values()).filter((other) => other !== tab && other.url);
     if (inactive.length) void readMetadata(inactive[inactiveMetadataIndex++ % inactive.length]);
   }, 650);
@@ -878,6 +1062,8 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
       closed = true;
       resetFrames();
       clearInterval(ticker);
+      clearTimeout(nativeFrameTimer);
+      for (const tab of tabs.values()) clearCaptureAcks(tab);
       await context.close().catch(() => {});
       tabs.clear();
     },

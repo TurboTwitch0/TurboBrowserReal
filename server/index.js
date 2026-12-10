@@ -10,6 +10,7 @@ import { createAccess, createClientAddress, createRateLimiter } from './access.j
 import { createBrowserSession } from './browser.js';
 import { createEgressProxy } from './egress.js';
 import { createDownloadScratch } from './scratch.js';
+import { captureBudget, FRAME_WINDOW } from './stream-budget.js';
 
 const production = process.argv.includes('--production') || process.env.NODE_ENV === 'production';
 const testing = !production && process.env.NODE_ENV === 'test';
@@ -30,7 +31,6 @@ const idleLifetime = testing ?
   Math.max(100, Math.min(defaultIdleLifetime, Number(process.env.ORBIT_TEST_IDLE_MS) || defaultIdleLifetime)) :
   defaultIdleLifetime;
 const accessProtocol = 'orbit.v1';
-const frameWindow = 5;
 const downloads = new Map();
 const sessions = new Map();
 const retainedQuota = { bytes: 0 };
@@ -282,15 +282,10 @@ sockets.on('connection', (socket, { principal, ip }) => {
   }
 
   function getStreamBudget() {
-    const amount = socket.bufferedAmount;
-    const windowFull = frameFlow.enabled && frameFlow.sent - frameFlow.received >= frameWindow;
-    if (socket.readyState !== WebSocket.OPEN || windowFull || amount > 512 * 1024) {
-      return { fps: 6, quality: 36, drop: true };
-    }
-    const unpainted = frameFlow.enabled ? frameFlow.received - frameFlow.displayed : 0;
-    if (amount > 256 * 1024 || unpainted >= 8) return { fps: 9, quality: 44, drop: false };
-    if (amount > 128 * 1024 || unpainted >= 3) return { fps: 16, quality: 55, drop: false };
-    return { fps: 24, quality: 72, drop: false };
+    const bytes = socket.readyState === WebSocket.OPEN ? socket.bufferedAmount : Infinity;
+    return captureBudget(bytes,
+      frameFlow.enabled ? frameFlow.sent - frameFlow.received : 0,
+      frameFlow.enabled ? frameFlow.received - frameFlow.displayed : 0);
   }
 
   function send(message) {
@@ -371,7 +366,7 @@ sockets.on('connection', (socket, { principal, ip }) => {
     if (message.type === 'frameFlow') {
       if (message.version === 1 && !frameFlow.enabled) {
         frameFlow.enabled = true;
-        send({ type: 'frameFlow', version: 1, window: frameWindow });
+        send({ type: 'frameFlow', version: 1, window: FRAME_WINDOW });
       }
       return;
     }
