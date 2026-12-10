@@ -1,49 +1,63 @@
 # Orbit Cloud Browser
 
+Orbit hosts its React viewer and Chromium engine separately. Vercel serves the static viewer. A Linux container runs Express, Playwright Chromium, WebSockets, and the outbound proxy. The browser connects directly from the viewer to the container's HTTPS and WSS endpoints.
+
+| Set on | Variable | Value |
+| --- | --- | --- |
+| Vercel at build time | `VITE_API_URL` | Exact HTTPS origin of the engine, for example `https://engine.example.com`. Omit the trailing slash. |
+| Vercel at build time | `VITE_WS_URL` | The same engine's WebSocket endpoint, for example `wss://engine.example.com/ws`. |
+| Container at runtime | `ORBIT_ORIGIN` | Exact HTTPS origin of the viewer, for example `https://universalbrowser.vercel.app`. Use the actual assigned host, without a trailing slash. |
+| Container secret | `ORBIT_ACCESS_TOKEN` | Shared sign-in credential of at least 24 bytes. Generate a random value with `openssl rand -hex 32` and store it in the backend host's secret settings. |
+| Container, optional | `PORT` or `ORBIT_PORT` | The ingress port. The image listens on all interfaces and defaults to 3001. `ORBIT_PORT` takes precedence. |
+| Container, optional | `ORBIT_BACKEND_HOST` | The expected HTTP Host, including a non-default port if needed. Use only when the proxy preserves that value. |
+| Container, optional | `ORBIT_MAX_SESSIONS` | Simultaneous sessions per process, from 1 to 16. Default 4. |
+| Container, optional | `ORBIT_TRUST_PROXY_NETWORKS` | Exact trusted ingress IPs or CIDRs, comma-separated. By default the rate limiter uses the TCP peer and ignores forwarded IPs. |
+| Container, optional | `ORBIT_DOWNLOAD_DIR` | An existing, writable scratch root, private to this worker's deployment. Defaults to the system temporary directory. |
+
+The two Vite values are public. Keep credentials in the container's secret store. Build the viewer again after changing either endpoint.
+
+## Project files
+
 ```text
 .
+├── .dockerignore
 ├── .gitignore
+├── Dockerfile
 ├── README.md
 ├── package.json
 ├── package-lock.json
+├── vercel.json
 ├── vite.config.js
 ├── server/
 │   ├── access.js
 │   ├── browser.js
 │   ├── egress.js
-│   └── index.js
+│   ├── index.js
+│   └── scratch.js
 ├── test/
-│   └── browser.test.js
+│   ├── browser.test.js
+│   └── scratch.test.js
 └── web/
     ├── index.html
     └── src/
         ├── App.jsx
         ├── RemoteView.jsx
+        ├── api.js
         ├── main.jsx
         ├── state.js
         └── styles.css
 ```
 
-Orbit opens sites in real Chromium pages on a Node.js server. Chromium sends JPEG viewport frames over a same-origin WebSocket, and the React client forwards browser input. Frame embedding restrictions such as `X-Frame-Options` and CSP `frame-ancestors` do not apply to those top-level pages.
-
-Each connection gets a dedicated Chromium context with shared cookies across its own tabs. The tabs retain their own navigation history, loading state, title, and favicon. Bookmarks, visited pages, pinned shortcuts, and preferences persist locally in the viewer. Remote tabs, cookies, and downloads live for the connected session.
-
 ## Run locally
 
-Use Node.js 22.12+ within the 22.x line or Node.js 24+.
+Use Node.js 22.12+ on the 22.x line or Node.js 24+. From the repository root, run:
 
 ```sh
-npm install
+npm ci
 npx playwright install chromium
 ```
 
-On Linux, if Chromium reports missing system libraries, install Playwright's platform dependencies with:
-
-```sh
-npx playwright install --with-deps chromium
-```
-
-Start the Chromium backend and the Vite frontend in separate terminals from the repository root:
+On a new Linux host, `npx playwright install --with-deps chromium` also installs Chromium's system libraries. Start these commands in separate terminals:
 
 ```sh
 npm run dev:server
@@ -53,39 +67,54 @@ npm run dev:server
 npm run dev:web
 ```
 
-Open `http://127.0.0.1:5173` on your own machine. Vite forwards browser traffic to the Node server on port 3001. Set `ORBIT_PORT` in both terminals if you need a different backend port.
+Open `http://127.0.0.1:5173` locally. Vite forwards `/api` and `/ws` to the loopback engine on port 3001. If you change the port, set it for both commands. Without a packaged Playwright browser, you can set `ORBIT_CHROMIUM_EXECUTABLE` to a compatible Chromium executable. Tests may run without Chromium sandboxing inside an isolated development environment. Production checks both the process UID and the Chromium sandbox setting.
 
-You can select an installed Chromium binary with `ORBIT_CHROMIUM_EXECUTABLE=/path/to/chromium`. For testing in an isolated Linux workspace that cannot start Chromium's sandbox, a loopback-only development process can use `ORBIT_CHROMIUM_SANDBOX=0`. Production mode rejects that setting.
+## Deploy the engine
 
-Orbit handles Ctrl/Cmd+T, W, L, and R when the host browser delivers those events. Hosts can reserve shortcuts for their own chrome. All four actions also have visible controls. Clipboard forwarding is plain text. If the viewer denies writing to the local clipboard, Orbit presents the text for manual copying.
+Use the repository root as the Docker build context on Railway, Render, or Fly.io. Select a Linux worker with support for Chromium's unprivileged user namespaces and long-lived WebSocket upgrades. Configure the variables above, HTTPS ingress, health checks at `/api/health`, and process restart on failure. Start with one replica. The ticket store, downloads, browser processes and connection limits belong to that replica. Scaling out needs consistent routing for the API and WebSocket or shared session infrastructure.
 
-## Verify
-
-```sh
-npm test
-```
-
-The suite builds the frontend, starts Orbit and a local fixture, and drives real Chromium instances. It checks streaming of a page that forbids framing, independent tab navigation, rejection of other local destinations, clipboard round trips, download retrieval, input forwarding from the React canvas, and bookmark persistence. To use system Chromium, prefix the command with `ORBIT_CHROMIUM_EXECUTABLE=/usr/bin/chromium`.
-
-## Deploy privately
+The Dockerfile pins the Microsoft Playwright image to the browser package version and image digest. It runs Node as `pwuser` under Tini. The following host-side commands demonstrate the production launch with Docker's init flag, the Playwright seccomp profile, and a capped temporary filesystem. Supply the production origin and access token through your shell or secret manager first.
 
 ```sh
-npm ci
-npx playwright install --with-deps chromium
-npm run build
-export ORBIT_ORIGIN=https://orbit.example.com
-export ORBIT_HOST=0.0.0.0
-export ORBIT_PORT=3001
-export ORBIT_ACCESS_TOKEN="$(openssl rand -hex 32)"
-npm start
+docker build -t orbit-browser .
+curl -fsSL https://raw.githubusercontent.com/microsoft/playwright/v1.65.2/utils/docker/seccomp_profile.json -o orbit-seccomp.json
+echo 'cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849  orbit-seccomp.json' | sha256sum -c -
+docker run --rm --init --name orbit-engine \
+  --security-opt seccomp=orbit-seccomp.json \
+  --shm-size=256m --pids-limit=512 --memory=2g --cpus=2 \
+  --tmpfs /tmp:rw,nosuid,nodev,size=384m,mode=1777 \
+  -p 127.0.0.1:3001:3001 \
+  -e ORBIT_ORIGIN -e ORBIT_ACCESS_TOKEN orbit-browser
 ```
 
-Set `ORBIT_ACCESS_TOKEN` through the host's secret store for a real deployment. Serve the exact `ORBIT_ORIGIN` through a TLS reverse proxy that upgrades `/ws` and supports long-lived streaming connections. Preserve the `Origin` header. The token login issues an HTTP-only, same-site cookie. `GET /api/health` reports engine readiness. Keep port 3001 private behind the reverse proxy.
+For builds behind a private TLS inspection proxy, supply the organization's trusted PEM certificate bundle with Docker BuildKit. The package installation reads the secret only during that build step.
 
-Run the server as a non-root user on a host that supports the Chromium sandbox. Use workload isolation and outbound firewall rules that block infrastructure, private networks, and metadata endpoints independently of the application proxy. Set memory, CPU, and temporary-storage quotas on the worker. The shared access gate is for private use. A multi-tenant public service needs independent worker isolation, user accounts and quotas, and abuse controls.
+```sh
+docker build --secret id=build_ca,src=/etc/ssl/certs/ca-certificates.crt -t orbit-browser .
+```
 
-The proxy accepts public HTTP/HTTPS destinations on ports 80 and 443. It resolves and validates destinations before making direct outbound connections. In an environment that requires a managed forward proxy, set `ORBIT_TRUST_PLATFORM_PROXY=1`, provide the trusted `HTTPS_PROXY`, and list the exact permitted hostnames in `ORBIT_PROXY_HOSTS`, including any required asset hosts. The upstream must enforce its own public-network routing rules. If the managed proxy intercepts TLS, install its trusted CA in the Chromium user's trust store. Orbit preserves Chromium's certificate checks.
+Put TLS ingress in front of the published port. On a managed platform, expose the platform port via its HTTPS service and preserve the browser's Origin during WebSocket upgrades. Its kernel, seccomp configuration, and worker limits determine whether the Chromium sandbox can start. Run the sign-in and navigation checks below on the selected plan. The container includes init for platforms that do not expose a Docker `--init` switch.
 
-`ORBIT_MAX_SESSIONS` defaults to four simultaneous connections, each with up to 15 tabs. Sessions close after 30 minutes without client actions or when their connection ends. Downloads available for retrieval expire after 15 minutes and are capped at 20 MB per file. Chromium can write temporary data before that size is known, so use a scratch-volume quota.
+Allow the worker to resolve public DNS names and connect directly to public TCP ports 80 and 443. On hosts that require an upstream HTTP proxy, the health check can pass while public navigation fails. Provide a network-level deny rule for private infrastructure and cloud metadata in addition to the application egress proxy. Give each worker its own capped temporary storage. On startup the worker reclaims abandoned download directories it can identify in its own PID namespace. Ephemeral storage handles container replacement. Kernel quotas bound in-flight downloads between application checks. Set `ORBIT_TRUST_PROXY_NETWORKS` only for the platform's verified ingress addresses, with a proxy that sanitizes forwarded headers. Without that setting, clients behind a shared proxy also share its rate limits.
 
-Orbit forwards visual frames and input. Remote audio, protected media, camera/microphone, and hardware-backed sign-in are outside this build. Sites can require a different client or challenge datacenter traffic, and public destinations remain subject to the deployment's outbound policy.
+## Deploy the viewer
+
+In Vercel, import the repository with the repository root as the **Root Directory**. Set `VITE_API_URL` and `VITE_WS_URL` before deploying. The checked-in `vercel.json` runs `npm ci` and `npm run build:vercel`, then publishes `dist/`. The build validates both endpoints and restricts the viewer's connection policy to the configured hosts. Set the exact assigned Vercel origin on the backend. A preview URL requires its own matching worker configuration.
+
+## How sessions work
+
+- The viewer reads `/api/config`, then sends the access token to `POST /api/login` over HTTPS. A successful response gives the viewer a signed one-hour bearer token held in memory. Reloading the viewer or signing out clears its in-memory credential.
+- Opening or reconnecting a WebSocket requires a fresh ticket from `POST /api/session-ticket`. The ticket expires after 30 seconds and is consumed once. The browser offers `orbit.v1` and the ticket as WebSocket subprotocols. The server selects `orbit.v1`. Configure ingress logging to omit authorization and WebSocket subprotocol headers and login bodies.
+- The proxy validates all DNS answers before opening a connection to a numeric public address. A redirect that opens a new connection goes through the same checks. A redirect within an existing HTTPS tunnel remains on its pinned peer. Browsing is limited to standard web ports 80 and 443. Production uses direct, validated egress. Chromium service workers are disabled so navigation interception remains effective.
+- The Node worker encodes Chromium capture frames as WebP. At low send-buffer pressure it targets up to 24 FPS. At higher pressure it lowers quality and cadence, then drops frames. Only one encode runs per session with the latest waiting frame retained. The viewer displays measured round-trip latency and painted FPS. An idle page can show zero FPS.
+- A transient disconnect triggers retries with exponential backoff and jitter. A new socket creates a fresh remote Chromium context. Bookmarks, history, shortcuts, settings, and open local tools survive reconnection. Remote tabs, page logins and downloads end with their context. An idle session requires an explicit reconnect.
+- Limits include 15 tabs per context, a 30-minute inactivity timeout and 64 KiB incoming messages. The engine limits sign-ins, ticket issuance, upgrades and messages per IP. Each session can retain eight downloads totalling 40 MiB, with a 20 MiB limit per completed file and a 15-minute retrieval window. Retrieval requires the owning session's bearer.
+- Remote audio, protected media, cameras and hardware-backed sign-in remain outside this viewport stream. Host browsers may reserve keyboard shortcuts. Remote page accessibility is limited by the canvas-based viewer.
+
+## Verification checklist
+
+1. Run `npm test`. The tests exercise a real Chromium renderer, valid WebP frames and decoded canvas pixels, remote input, clipboard, downloads, direct and redirected local-destination blocking, reconnect with bookmark persistence, exact CORS origins, Host validation, one-use WebSocket tickets, idle expiry and cleanup after a killed worker. To use system Chromium, run `ORBIT_CHROMIUM_EXECUTABLE=/usr/bin/chromium npm test`.
+2. With both Vite endpoint variables set, run `npm run build:vercel`. Check that `dist/index.html` contains the intended HTTPS and WSS hosts. Repeat without the variables to confirm a misconfigured deployment fails to build.
+3. Start the container, request `GET /api/health`, and verify `{"ready":true}`. Sign in from the configured viewer, navigate to a permitted public HTTPS site, and confirm a rendered frame. Health alone does not exercise a renderer.
+4. On the deployed origins, confirm that sign-in and downloads work with third-party cookies disabled. Briefly interrupt the WebSocket, restore connectivity and open a saved bookmark. Check the displayed connection status, round-trip latency and FPS while interacting with the page.
+5. On a touch device, tap a link, swipe to scroll, and use the keyboard button to type into a focused remote input. Confirm swipe gestures do not also activate links.

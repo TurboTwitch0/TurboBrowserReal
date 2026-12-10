@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, Clock3, GitFork, Globe2, House,
-  LayoutGrid, LockKeyhole, Mail, Orbit, PanelRight, Play, Plus, RotateCw, Search, Settings2,
+  LayoutGrid, LockKeyhole, LogOut, Mail, Orbit, PanelRight, Play, Plus, RotateCw, Search, Settings2,
   Sparkles, Star, TriangleAlert, WifiOff, X,
 } from 'lucide-react';
 import { RemoteView, useRemoteSession } from './RemoteView.jsx';
+import { apiConfigError, downloadFile, getApiConfig, loginApi } from './api.js';
 import {
   ACCENTS, DEFAULT_SETTINGS, DEFAULT_SHORTCUTS, HOME_URL, SEARCH_ENGINES, addressLabel,
   moveTab, normalizeEntries, normalizeSettings, parseAddress, useStoredState, visitHistory, webUrl,
@@ -19,6 +20,7 @@ const PANES = [
 ];
 
 const SHORTCUT_ICONS = { youtube: Play, github: GitFork, chatgpt: Sparkles, gmail: Mail };
+const EMPTY_REMOTE = { tabs: [], activeTabId: null };
 const EMPTY_TEXT = {
   bookmarks: 'Star a page to save it here.',
   history: 'Pages you visit appear here.',
@@ -42,7 +44,7 @@ function Favicon({ tab }) {
   return tab?.url && tab.url !== HOME_URL ? <Globe2 size={15} /> : <Orbit size={15} />;
 }
 
-function TabBar({ tabs, activeId, ready, status, reconnect, send, reorder }) {
+function TabBar({ tabs, activeId, ready, status, latency, fps, reconnect, send, reorder }) {
   const [draggedId, setDraggedId] = useState(null);
   const [dropId, setDropId] = useState(null);
 
@@ -70,7 +72,14 @@ function TabBar({ tabs, activeId, ready, status, reconnect, send, reorder }) {
     document.getElementById(`orbit-tab-${nextId}`)?.focus();
   }
 
-  const connectionLabel = { connecting: 'Connecting', connected: 'Connected', disconnected: 'Disconnected' }[status];
+  const connectionLabel = {
+    idle: 'Offline',
+    connecting: 'Connecting',
+    connected: 'Connected',
+    reconnecting: 'Reconnecting',
+    disconnected: 'Disconnected',
+  }[status];
+  const canReconnect = ['reconnecting', 'disconnected'].includes(status);
 
   return (
     <div className="tab-strip">
@@ -123,13 +132,21 @@ function TabBar({ tabs, activeId, ready, status, reconnect, send, reorder }) {
       </div>
       <IconButton Icon={Plus} label="New tab" className="new-tab" disabled={!ready}
         onClick={() => send({ type: 'newTab' })} />
-      {status === 'disconnected' ? (
-        <button type="button" className="connection" data-status={status} title="Reconnect" onClick={reconnect}>
-          {connectionLabel}
-        </button>
-      ) : (
-        <span className="connection" data-status={status} role="status">{connectionLabel}</span>
-      )}
+      <div className="connection-group">
+        {status === 'connected' && (Number.isFinite(latency) || Number.isFinite(fps)) && (
+          <span className="network-stats" title="Connection latency and frames per second">
+            {Number.isFinite(latency) && <span>{Math.round(latency)} ms</span>}
+            {Number.isFinite(fps) && <span>{Math.round(fps)} fps</span>}
+          </span>
+        )}
+        {canReconnect ? (
+          <button type="button" className="connection" data-status={status} title="Reconnect" onClick={reconnect}>
+            {connectionLabel}
+          </button>
+        ) : (
+          <span className="connection" data-status={status} role="status">{connectionLabel}</span>
+        )}
+      </div>
     </div>
   );
 }
@@ -366,17 +383,8 @@ function Settings({ settings, updateSettings, shortcuts, setShortcuts, notify })
   );
 }
 
-function sameOriginDownload(value) {
-  try {
-    const url = new URL(value, location.origin);
-    return url.origin === location.origin && /^https?:$/.test(url.protocol) ? url.href : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function Drawer({ pane, setPane, bookmarks, setBookmarks, history, setHistory, downloads,
-  tabs, ready, send, navigate, settingsProps, notice }) {
+  tabs, ready, send, navigate, settingsProps, notice, onDownload, downloading }) {
   const header = PANES.find(({ value }) => value === pane).name;
   const items = { bookmarks, history, downloads, tabs }[pane];
   const remove = pane === 'bookmarks' ? setBookmarks : pane === 'history' ? setHistory : null;
@@ -401,10 +409,10 @@ function Drawer({ pane, setPane, bookmarks, setBookmarks, history, setHistory, d
               return (
                 <li className="drawer-row" key={item.id || item.url}>
                   {pane === 'downloads' ? (
-                    <a className="drawer-item" href={sameOriginDownload(item.url)} download={item.name}
-                      title={label}>
+                    <button className="drawer-item" type="button" disabled={!ready || Boolean(downloading)}
+                      title={label} onClick={() => onDownload(item)}>
                       <ArrowDownToLine size={16} aria-hidden="true" /><span>{label}</span>
-                    </a>
+                    </button>
                   ) : (
                     <button className="drawer-item" type="button" title={label} disabled={!ready}
                       onClick={() => pane === 'tabs'
@@ -435,6 +443,57 @@ function PageState({ Icon, title, detail, label, onAction }) {
       <h1 className="page-state-title">{title}</h1>
       <p className="page-state-copy">{detail}</p>
       {onAction && <button className="action-button" type="button" onClick={onAction}>{label}</button>}
+    </section>
+  );
+}
+
+function LoginPanel({ onAuthenticated, expired }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const pending = useRef(null);
+  const tokenInput = useRef(null);
+
+  useEffect(() => {
+    tokenInput.current?.focus();
+    return () => pending.current?.abort();
+  }, []);
+
+  async function signIn(event) {
+    event.preventDefault();
+    if (pending.current) return;
+    const secret = tokenInput.current.value;
+    tokenInput.current.value = '';
+    if (!secret) return;
+    const attempt = new AbortController();
+    pending.current = attempt;
+    setSubmitting(true);
+    setError('');
+    try {
+      const session = await loginApi(secret, { signal: attempt.signal });
+      if (!attempt.signal.aborted) onAuthenticated(session);
+    } catch (failure) {
+      if (!attempt.signal.aborted) setError(failure.message);
+    } finally {
+      if (!attempt.signal.aborted) setSubmitting(false);
+      pending.current = null;
+    }
+  }
+
+  return (
+    <section className="page-state login-state" aria-labelledby="orbit-login-title">
+      <span className="page-state-icon"><LockKeyhole aria-hidden="true" size={23} /></span>
+      <h1 className="page-state-title" id="orbit-login-title">Sign in to Orbit</h1>
+      <p className="page-state-copy">{expired ? 'Your session expired. Enter your access token to reconnect.'
+        : 'Enter your access token to start browsing.'}</p>
+      <form className="login-form" onSubmit={signIn} aria-busy={submitting}>
+        <label htmlFor="orbit-access-token">Access token</label>
+        <input id="orbit-access-token" type="password" autoComplete="off" autoCapitalize="off"
+          spellCheck={false} maxLength={1024} ref={tokenInput} disabled={submitting} required />
+        {error && <p className="login-error" role="alert">{error}</p>}
+        <button type="submit" className="action-button" disabled={submitting}>
+          {submitting ? 'Signing in…' : 'Sign in'}
+        </button>
+      </form>
     </section>
   );
 }
@@ -482,8 +541,14 @@ function ClipboardDialog({ text, onClose, notify }) {
 }
 
 export default function App() {
-  const [remote, setRemote] = useState({ tabs: [], activeTabId: null });
+  const [remote, setRemote] = useState(EMPTY_REMOTE);
+  const [config, setConfig] = useState(null);
+  const [configError, setConfigError] = useState(apiConfigError);
+  const [configAttempt, setConfigAttempt] = useState(0);
+  const [authSession, setAuthSession] = useState(null);
+  const [authExpired, setAuthExpired] = useState(false);
   const [downloads, setDownloads] = useState([]);
+  const [downloading, setDownloading] = useState(null);
   const [pane, setPane] = useState(null);
   const [notice, setNotice] = useState('');
   const [clipboard, setClipboard] = useState(null);
@@ -493,6 +558,8 @@ export default function App() {
   const [settings, setSettings] = useStoredState('settings', DEFAULT_SETTINGS, normalizeSettings);
   const addressRef = useRef(null);
   const lastVisits = useRef(new Map());
+  const sessionEpoch = useRef(0);
+  const activeDownload = useRef(null);
   const noticeTimer = useRef(null);
 
   const notify = useCallback((text) => {
@@ -502,6 +569,47 @@ export default function App() {
   }, []);
 
   useEffect(() => () => clearTimeout(noticeTimer.current), []);
+
+  useEffect(() => {
+    if (apiConfigError) return;
+    const request = new AbortController();
+    getApiConfig({ signal: request.signal }).then((result) => {
+      if (!request.signal.aborted) setConfig(result);
+    }).catch((error) => {
+      if (!request.signal.aborted) setConfigError(error.message);
+    });
+    return () => request.abort();
+  }, [configAttempt]);
+
+  const clearRemote = useCallback(() => {
+    sessionEpoch.current += 1;
+    activeDownload.current?.abort();
+    activeDownload.current = null;
+    setRemote(EMPTY_REMOTE);
+    setDownloads([]);
+    setDownloading(null);
+    setClipboard(null);
+    lastVisits.current.clear();
+  }, []);
+
+  const endSession = useCallback((expired) => {
+    clearRemote();
+    setAuthSession(null);
+    setAuthExpired(expired);
+    setPane(null);
+    setNotice('');
+    clearTimeout(noticeTimer.current);
+  }, [clearRemote]);
+
+  const handleAuthExpired = useCallback(() => endSession(true), [endSession]);
+
+  useEffect(() => {
+    if (!authSession?.expiresAt) return;
+    const expires = typeof authSession.expiresAt === 'number' ? authSession.expiresAt : Date.parse(authSession.expiresAt);
+    if (!Number.isFinite(expires)) return;
+    const expiration = setTimeout(handleAuthExpired, Math.max(0, expires - Date.now()));
+    return () => clearTimeout(expiration);
+  }, [authSession, handleAuthExpired]);
 
   const onMessage = useCallback((message) => {
     if (message.type === 'tabs') {
@@ -531,22 +639,57 @@ export default function App() {
         setClipboard(message.text);
         return;
       }
-      navigator.clipboard.writeText(message.text).catch(() => setClipboard(message.text));
+      const epoch = sessionEpoch.current;
+      navigator.clipboard.writeText(message.text).catch(() => {
+        if (epoch === sessionEpoch.current) setClipboard(message.text);
+      });
     }
     if (message.type === 'error') notify(message.message || 'The browser engine could not complete that action.');
   }, [notify, setHistory]);
 
-  const { status, send, frameRef, reconnect } = useRemoteSession({ onMessage });
+  const signInRequired = config?.authRequired && !authSession;
+  const enabled = Boolean(config && !signInRequired);
+  const { status, send, frameRef, reconnect, latency, fps } = useRemoteSession({
+    onMessage, enabled, authToken: authSession?.token, onAuthExpired: handleAuthExpired,
+  });
+
+  useEffect(() => {
+    if (status === 'reconnecting' || status === 'disconnected') clearRemote();
+  }, [clearRemote, status]);
+
   const active = remote.tabs.find((tab) => tab.id === remote.activeTabId);
-  const ready = status === 'connected' && Boolean(active);
+  const ready = enabled && status === 'connected' && Boolean(active);
   const activeURL = webUrl(active?.url);
   const bookmarked = Boolean(activeURL && bookmarks.some(({ url }) => url === activeURL));
 
   function restartSession() {
-    setRemote({ tabs: [], activeTabId: null });
-    setDownloads([]);
-    lastVisits.current.clear();
+    clearRemote();
     reconnect();
+  }
+
+  function retryConfig() {
+    setConfigError(null);
+    setConfigAttempt((attempt) => attempt + 1);
+  }
+
+  async function saveDownload(item) {
+    if (activeDownload.current) return;
+    const epoch = sessionEpoch.current;
+    const controller = new AbortController();
+    activeDownload.current = controller;
+    setDownloading(item.id);
+    try {
+      await downloadFile(item, authSession?.token, { signal: controller.signal });
+    } catch (failure) {
+      if (epoch !== sessionEpoch.current) return;
+      if (failure.status === 401 && authSession) handleAuthExpired();
+      else notify(failure.message);
+    } finally {
+      if (epoch === sessionEpoch.current) {
+        activeDownload.current = null;
+        setDownloading(null);
+      }
+    }
   }
 
   const navigate = useCallback((value) => {
@@ -606,7 +749,8 @@ export default function App() {
     <div className="orbit" style={{ '--accent': settings.accent }}>
       <header className="chrome" aria-label="Browser controls">
         <TabBar tabs={remote.tabs} activeId={remote.activeTabId} ready={ready}
-          status={status} reconnect={restartSession} send={send} reorder={reorder} />
+          status={!config && !configError ? 'connecting' : status} latency={latency}
+          fps={activeURL ? fps : null} reconnect={restartSession} send={send} reorder={reorder} />
         <div className="nav-bar">
           <nav className="navigation" aria-label="Page navigation">
             <IconButton Icon={ArrowLeft} label="Back" disabled={!ready || !active?.canGoBack}
@@ -624,7 +768,9 @@ export default function App() {
               className="bookmark-button" disabled={!ready || !activeURL || Boolean(active?.error)} onClick={toggleBookmark} />
             <span className="chrome-divider" aria-hidden="true" />
             <IconButton Icon={PanelRight} label={pane ? 'Close quick tools' : 'Open quick tools'}
-              pressed={Boolean(pane)} onClick={() => setPane(pane ? null : 'bookmarks')} />
+              pressed={Boolean(pane)} disabled={Boolean(signInRequired)}
+              onClick={() => setPane(pane ? null : 'bookmarks')} />
+            {authSession && <IconButton Icon={LogOut} label="Sign out" onClick={() => endSession(false)} />}
           </div>
         </div>
         {ready && active?.loading && <div className="chrome-progress" role="progressbar" aria-label="Page loading" />}
@@ -632,7 +778,18 @@ export default function App() {
       <main className="workspace">
         <div className="surface" id="orbit-surface" role={active ? 'tabpanel' : undefined}
           aria-labelledby={active ? `orbit-tab-${active.id}` : undefined}>
-          {status === 'disconnected' ? (
+          {configError ? (
+            <PageState Icon={WifiOff} title="Browser engine unavailable" detail={configError}
+              label="Try again" onAction={apiConfigError ? undefined : retryConfig} />
+          ) : signInRequired ? (
+            <LoginPanel expired={authExpired} onAuthenticated={(session) => {
+              setAuthExpired(false);
+              setAuthSession(session);
+            }} />
+          ) : status === 'reconnecting' ? (
+            <PageState Icon={RotateCw} title="Reconnecting to Orbit" detail="Orbit will try to start a new cloud session."
+              label="Reconnect" onAction={restartSession} />
+          ) : status === 'disconnected' ? (
             <PageState Icon={WifiOff} title="Disconnected from Orbit" detail="Reconnect to start a new cloud browsing session."
               label="Reconnect" onAction={restartSession} />
           ) : active?.error ? (
@@ -645,10 +802,11 @@ export default function App() {
               openSettings={() => setPane('settings')} />
           )}
         </div>
-        {pane && (
+        {pane && !signInRequired && (
           <Drawer pane={pane} setPane={setPane} bookmarks={bookmarks} setBookmarks={setBookmarks}
             history={history} setHistory={setHistory} downloads={downloads} tabs={remote.tabs} ready={ready}
-            send={send} navigate={navigate} notice={notice} settingsProps={{ settings, updateSettings: setSettings,
+            send={send} navigate={navigate} notice={notice} onDownload={saveDownload} downloading={downloading}
+            settingsProps={{ settings, updateSettings: setSettings,
               shortcuts, setShortcuts, notify }} />
         )}
         {!pane && notice && <div className="toast" role="status">{notice}</div>}

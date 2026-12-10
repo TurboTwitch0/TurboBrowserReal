@@ -1,8 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 
 const HUB = 'about:blank#orbit';
+const CHROMIUM_ERROR_DOCUMENT = 'chrome-error://chromewebdata/';
+const BLOCKED_NAVIGATION = 'Orbit opens HTTP and HTTPS pages. This address was blocked.';
 const MAX_TABS = 15;
 const MAX_TEXT = 64 * 1024;
+const MAX_JPEG_BYTES = 6 * 1024 * 1024;
+const MAX_PIXELS = 1920 * 1200;
+const STREAM_DEFAULTS = { fps: 24, quality: 70, drop: false };
 const NAVIGATION_OPTIONS = { waitUntil: 'domcontentloaded', timeout: 30_000 };
 const BUTTONS = new Set(['left', 'middle', 'right']);
 const MODIFIERS = { Alt: 'alt', Control: 'control', Meta: 'meta', Shift: 'shift' };
@@ -15,12 +21,14 @@ function webUrl(value) {
   }
   try {
     const url = new URL(value);
-    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password
-      ? url.href
-      : null;
+    return isWebAddress(url) ? url.href : null;
   } catch {
     return null;
   }
+}
+
+function isWebAddress(url) {
+  return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password;
 }
 
 function finiteBetween(value, min, max) {
@@ -116,14 +124,16 @@ async function pasteEvent(frame, text) {
   }, text).catch(() => null);
 }
 
-export async function createBrowserSession({ browser, send, browserProxy, onDownload }) {
+export async function createBrowserSession({ browser, send, browserProxy, onDownload, getStreamBudget, onActivity }) {
   let viewport = { width: 1280, height: 720 };
   const context = await browser.newContext({
     viewport,
     ...(browserProxy ? { proxy: browserProxy } : {}),
     acceptDownloads: true,
+    serviceWorkers: 'block',
   });
   const tabs = new Map();
+  const tabsByPage = new WeakMap();
   let activeTabId = '';
   let streamTab = null;
   let closed = false;
@@ -133,6 +143,11 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   let pendingPopups = 0;
   let pendingCommands = 0;
   let inactiveMetadataIndex = 0;
+  let streamEpoch = 0;
+  let pendingFrame = null;
+  let encoding = false;
+  let encodeTimer = null;
+  let lastEncodedAt = -Infinity;
 
   function publish() {
     if (closed) return;
@@ -160,19 +175,84 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     if (!closed) send({ type: 'error', message });
   }
 
-  function sendFrame(tab, bytes) {
-    if (closed || tab.id !== activeTabId || !tab.url || tab.error) return;
+  function activity() {
+    if (!closed) onActivity?.();
+  }
+
+  function streamBudget() {
+    const budget = getStreamBudget?.() ?? STREAM_DEFAULTS;
+    return {
+      fps: finiteBetween(budget.fps, 1, 30) ?? STREAM_DEFAULTS.fps,
+      quality: Math.round(finiteBetween(budget.quality, 25, 90) ?? STREAM_DEFAULTS.quality),
+      drop: budget.drop === true,
+    };
+  }
+
+  function canCapture(tab) {
+    return !closed && tab.id === activeTabId && !tab.page.isClosed() && tab.url && !tab.error
+      && webUrl(tab.page.url());
+  }
+
+  function resetFrames() {
+    streamEpoch++;
+    pendingFrame = null;
+    lastEncodedAt = -Infinity;
+    clearTimeout(encodeTimer);
+    encodeTimer = null;
+  }
+
+  function pumpFrames() {
+    if (encoding || encodeTimer || !pendingFrame || closed) return;
+    const budget = streamBudget();
+    const now = performance.now();
+    const delay = lastEncodedAt + 1000 / budget.fps - now;
+    if (budget.drop || delay > 0) {
+      encodeTimer = setTimeout(() => {
+        encodeTimer = null;
+        pumpFrames();
+      }, budget.drop ? 100 : Math.ceil(delay));
+      encodeTimer.unref?.();
+      return;
+    }
+    const { tab, jpeg, epoch } = pendingFrame;
+    pendingFrame = null;
+    if (epoch !== streamEpoch || !canCapture(tab)) return;
+    encoding = true;
+    lastEncodedAt = now;
+    const input = typeof jpeg === 'string' ? Buffer.from(jpeg, 'base64') : jpeg;
+    void sharp(input, { limitInputPixels: MAX_PIXELS })
+      .timeout({ seconds: 2 })
+      .webp({ quality: budget.quality, effort: 1 })
+      .toBuffer()
+      .then((bytes) => {
+        if (epoch !== streamEpoch || !canCapture(tab)) return;
+        if (!streamBudget().drop) send(Buffer.concat([tab.framePrefix, bytes]));
+        else if (!pendingFrame) pendingFrame = { tab, jpeg, epoch };
+      })
+      .catch(() => {})
+      .finally(() => {
+        encoding = false;
+        pumpFrames();
+      });
+  }
+
+  function queueFrame(tab, jpeg) {
+    if (!canCapture(tab)) return;
+    const maxLength = typeof jpeg === 'string' ? Math.ceil(MAX_JPEG_BYTES * 4 / 3) : MAX_JPEG_BYTES;
+    if (!jpeg || jpeg.length > maxLength) return;
     tab.frameNumber++;
-    send(Buffer.concat([tab.framePrefix, bytes]));
+    pendingFrame = { tab, jpeg, epoch: streamEpoch };
+    pumpFrames();
   }
 
   async function stillFrame(tab) {
-    if (tab.screenshotPending || tab.id !== activeTabId || closed || !tab.url || tab.error) return;
+    if (tab.screenshotPending || !canCapture(tab) || streamBudget().drop) return;
     tab.screenshotPending = true;
     const previousFrame = tab.frameNumber;
+    const epoch = streamEpoch;
     try {
-      const image = await tab.page.screenshot({ type: 'jpeg', quality: 76, timeout: 4_000 });
-      if (previousFrame === tab.frameNumber) sendFrame(tab, image);
+      const image = await tab.page.screenshot({ type: 'jpeg', quality: 86, timeout: 4_000 });
+      if (epoch === streamEpoch && previousFrame === tab.frameNumber) queueFrame(tab, image);
     } catch {
       // A navigation or tab close can interrupt a capture. The next frame will replace it.
     } finally {
@@ -183,7 +263,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   function syncCapture(snapshot = false) {
     captureQueue = captureQueue.then(async () => {
       const active = tabs.get(activeTabId);
-      const target = active?.url && !active.error && !closed ? active : null;
+      const target = active && canCapture(active) ? active : null;
       if (target !== streamTab) {
         if (streamTab?.screencast) {
           const oldStream = streamTab;
@@ -193,10 +273,11 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
         streamTab = target;
         if (target) {
           try {
-            await target.client.send('Page.startScreencast', { format: 'jpeg', quality: 76, everyNthFrame: 1 });
             target.screencast = true;
+            await target.client.send('Page.startScreencast', { format: 'jpeg', quality: 86, everyNthFrame: 1 });
           } catch {
             // Fall back to viewport screenshots when this Chromium build lacks screencast.
+            target.screencast = false;
           }
           void stillFrame(target);
         }
@@ -224,7 +305,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     const url = tab.url;
     try {
       const [title, history] = await Promise.all([
-        url ? tab.page.title().catch(() => '') : '',
+        url && !tab.error ? tab.page.title().catch(() => '') : '',
         tab.client.send('Page.getNavigationHistory').catch(() => null),
       ]);
       if (tab.url === url && tabs.has(tab.id)) {
@@ -242,6 +323,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
 
   function failNavigation(tab, reason) {
     if (!tabs.has(tab.id) || tab.page.isClosed()) return;
+    if (tab.id === activeTabId) resetFrames();
     tab.loading = false;
     tab.error = reason;
     publish();
@@ -249,8 +331,23 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     void syncCapture();
   }
 
+  function recoverBlockedPage(tab) {
+    tab.blockedRecovery = ++tab.revision;
+    tab.pending = null;
+    failNavigation(tab, BLOCKED_NAVIGATION);
+    void tab.page.goto(HUB, NAVIGATION_OPTIONS).catch(() => {});
+  }
+
   function onCommitted(tab, location) {
-    if (location !== HUB && !webUrl(location)) return;
+    if (location !== HUB && !webUrl(location)) {
+      if (location !== CHROMIUM_ERROR_DOCUMENT && !(location === 'about:blank' && !tab.url)) {
+        recoverBlockedPage(tab);
+      }
+      return;
+    }
+    if (tab.id === activeTabId) resetFrames();
+    const recovering = location === HUB && tab.blockedRecovery === tab.revision;
+    tab.blockedRecovery = null;
     const url = location === HUB ? '' : location;
     if (url !== tab.url) {
       tab.icon = '';
@@ -259,7 +356,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     }
     tab.url = url;
     tab.pending = null;
-    tab.error = '';
+    tab.error = recovering ? BLOCKED_NAVIGATION : '';
     publish();
     void readMetadata(tab);
     void syncCapture(true);
@@ -279,6 +376,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   async function activate(tab) {
     if (!tab || tab.page.isClosed()) return;
     const previous = tabs.get(activeTabId);
+    if (previous !== tab) resetFrames();
     activeTabId = tab.id;
     publish();
     await releaseInput(previous === tab ? null : previous);
@@ -294,6 +392,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   async function remove(tab) {
     if (!tabs.delete(tab.id) || closed) return;
     if (tab.id === activeTabId) {
+      resetFrames();
       const next = Array.from(tabs.values()).at(-1);
       if (next) {
         await activate(next);
@@ -322,9 +421,10 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
       keys: new Map(), buttons: new Set(), syntheticModifiers: new Set(),
     };
     tabs.set(id, tab);
+    tabsByPage.set(page, tab);
     client.on('Page.screencastFrame', ({ data, sessionId }) => {
       void client.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
-      if (tab.screencast) sendFrame(tab, Buffer.from(data, 'base64'));
+      if (tab.screencast) queueFrame(tab, data);
     });
     page.on('popup', (popup) => {
       if (closed || tabs.size + pendingPopups >= MAX_TABS) {
@@ -408,6 +508,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
         if (!closed && result) send({ type: 'download', download: result });
       }).catch(() => notice('This download could not be saved.'));
     });
+    if (!url && ![HUB, 'about:blank', CHROMIUM_ERROR_DOCUMENT].includes(location)) recoverBlockedPage(tab);
     return tab;
   }
 
@@ -422,6 +523,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
       if (url) {
         issueNavigation(tab, () => page.goto(url, NAVIGATION_OPTIONS), url);
       }
+      return tab;
     } catch (error) {
       await page.close().catch(() => {});
       throw error;
@@ -484,24 +586,28 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     const x = finiteBetween(message.x, 0, viewport.width - 1);
     const y = finiteBetween(message.y, 0, viewport.height - 1);
     if (x === null || y === null) return;
+    const button = message.button ?? 'left';
+    const historyButton = button === 'back' || button === 'forward';
+    if (message.action !== 'move' && !historyButton && !BUTTONS.has(button)) return;
     await syncModifiers(tab, message.modifiers);
     await tab.page.mouse.move(x, y);
     if (message.action === 'move') return;
-    if (message.button === 'back' || message.button === 'forward') {
+    if (historyButton) {
       if (message.action === 'up') {
-        const action = message.button === 'back' ? 'goBack' : 'goForward';
+        const action = button === 'back' ? 'goBack' : 'goForward';
+        if (button === 'back' ? tab.canGoBack : tab.canGoForward) activity();
         issueNavigation(tab, () => tab.page[action](NAVIGATION_OPTIONS));
       }
       return;
     }
-    const button = BUTTONS.has(message.button) ? message.button : 'left';
     const clickCount = Math.trunc(finiteBetween(message.clickCount, 1, 3) ?? 1);
     if (message.action === 'down') {
       await tab.page.mouse.down({ button, clickCount });
       tab.buttons.add(button);
+      activity();
     } else {
       await tab.page.mouse.up({ button, clickCount });
-      tab.buttons.delete(button);
+      if (tab.buttons.delete(button)) activity();
     }
   }
 
@@ -512,48 +618,57 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     if (x !== null && y !== null) await tab.page.mouse.move(x, y);
     const deltaX = finiteBetween(message.deltaX, -4_000, 4_000) ?? 0;
     const deltaY = finiteBetween(message.deltaY, -4_000, 4_000) ?? 0;
-    if (deltaX || deltaY) await tab.page.mouse.wheel(deltaX, deltaY);
+    if (deltaX || deltaY) {
+      await tab.page.mouse.wheel(deltaX, deltaY);
+      activity();
+    }
   }
 
   async function key(tab, message) {
     const name = typeof message.key === 'string' ? message.key : '';
     const code = typeof message.code === 'string' && message.code.length <= 40 ? message.code : name;
-    if (message.action !== 'up' && message.action !== 'down') return;
+    if (!name || name.length > 24 || (message.action !== 'up' && message.action !== 'down')) return;
     await syncModifiers(tab, message.modifiers, name);
     if (message.action === 'up') {
       const downKey = tab.keys.get(code);
       if (downKey) {
         await tab.page.keyboard.up(downKey);
         tab.keys.delete(code);
+        activity();
       } else if (tab.syntheticModifiers.delete(name)) {
         await tab.page.keyboard.up(name);
       }
       return;
     }
-    if (!name || name.length > 24) return;
     const knownKey = name === ' ' ? 'Space' : /^[!-~]$/.test(name) || NON_PRINTING_KEYS.test(name) ? name : null;
     if (!knownKey) {
       if (Array.from(name).length === 1 && !Array.from(tab.keys.values()).some((value) => ['Control', 'Meta', 'Alt'].includes(value))) {
         await tab.page.keyboard.insertText(name);
+        activity();
       }
       return;
     }
     if (!tab.syntheticModifiers.delete(knownKey)) await tab.page.keyboard.down(knownKey);
     tab.keys.set(code, knownKey);
+    activity();
   }
 
   async function clipboard(tab, message) {
     const frames = tab.page.frames().reverse();
     const deadline = Date.now() + 750;
-    if (message.action === 'paste' && typeof message.text === 'string' && message.text.length <= MAX_TEXT) {
+    if (message.action === 'paste' && typeof message.text === 'string' && message.text && message.text.length <= MAX_TEXT) {
       for (const frame of frames) {
         const budget = deadline - Date.now();
         if (budget <= 0) break;
         const proceed = await within(pasteEvent(frame, message.text), Math.min(150, budget));
-        if (proceed === false) return;
+        if (proceed === false) {
+          activity();
+          return;
+        }
         if (proceed === true) break;
       }
       await tab.page.keyboard.insertText(message.text);
+      activity();
     }
     if (message.action === 'copy' || message.action === 'cut') {
       for (const frame of frames) {
@@ -562,6 +677,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
         const selection = await within(readSelection(frame, message.action === 'cut'), Math.min(150, budget));
         if (!selection?.text) continue;
         send({ type: 'clipboard', text: selection.text.slice(0, MAX_TEXT) });
+        activity();
         if (selection.editable) await tab.page.keyboard.press('Backspace');
         break;
       }
@@ -571,16 +687,19 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   async function perform(message) {
     if (closed || !message || typeof message.type !== 'string') return;
     if (message.type === 'newTab') {
-      if (message.url && !webUrl(message.url)) return notice('Enter an HTTP or HTTPS address.');
-      return openTab(webUrl(message.url));
+      if (message.url != null && !webUrl(message.url)) return notice('Enter an HTTP or HTTPS address.');
+      if (await openTab(webUrl(message.url))) activity();
+      return;
     }
     if (message.type === 'reorderTabs') {
       const ids = message.tabIds;
       if (!Array.isArray(ids) || ids.length !== tabs.size || new Set(ids).size !== tabs.size || !ids.every((id) => tabs.has(id))) return;
+      if (Array.from(tabs.keys()).every((id, index) => ids[index] === id)) return;
       const ordered = ids.map((id) => [id, tabs.get(id)]);
       tabs.clear();
       for (const [id, tab] of ordered) tabs.set(id, tab);
       publish();
+      activity();
       return;
     }
     const tab = tabs.get(message.tabId ?? activeTabId);
@@ -588,28 +707,39 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     const page = tab.page;
     switch (message.type) {
       case 'activateTab':
-        return activate(tab);
+        if (tab.id !== activeTabId) {
+          await activate(tab);
+          activity();
+        }
+        return;
       case 'closeTab':
         await page.close();
+        activity();
         return remove(tab);
       case 'navigate': {
         const url = webUrl(message.url);
         if (!url) return notice('Enter an HTTP or HTTPS address.');
+        activity();
         return issueNavigation(tab, () => page.goto(url, NAVIGATION_OPTIONS), url);
       }
       case 'home':
+        if (tab.url || tab.error || tab.loading) activity();
         return issueNavigation(tab, () => page.goto(HUB, NAVIGATION_OPTIONS), '');
       case 'back':
+        if (tab.canGoBack) activity();
         return issueNavigation(tab, () => page.goBack(NAVIGATION_OPTIONS));
       case 'forward':
+        if (tab.canGoForward) activity();
         return issueNavigation(tab, () => page.goForward(NAVIGATION_OPTIONS));
       case 'reload': {
+        activity();
         const retryUrl = tab.error && tab.pending;
         return retryUrl
           ? issueNavigation(tab, () => page.goto(retryUrl, NAVIGATION_OPTIONS), retryUrl)
           : issueNavigation(tab, () => page.reload(NAVIGATION_OPTIONS));
       }
       case 'stop':
+        if (tab.loading) activity();
         tab.revision++;
         await tab.client.send('Page.stopLoading').catch(() => {});
         tab.pending = null;
@@ -622,6 +752,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
         if (width === null || height === null || tab.id !== activeTabId) return;
         const size = { width: Math.round(width), height: Math.round(height) };
         if (size.width === viewport.width && size.height === viewport.height) return;
+        resetFrames();
         viewport = size;
         await page.setViewportSize(viewport);
         Object.assign(tab, viewport);
@@ -638,8 +769,9 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
       case 'key': return key(tab, message);
       case 'releaseInput': return releaseInput(tab);
       case 'text':
-        if (typeof message.text === 'string' && message.text.length <= MAX_TEXT) {
-          return page.keyboard.insertText(message.text);
+        if (typeof message.text === 'string' && message.text && message.text.length <= MAX_TEXT) {
+          await page.keyboard.insertText(message.text);
+          activity();
         }
         return;
       case 'clipboard': return clipboard(tab, message);
@@ -648,6 +780,24 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
   }
 
   try {
+    // Intercept unsupported navigation requests before the renderer loads them. Some
+    // schemes never make a request; the commit guard also keeps them off the stream.
+    await context.route((url) => url.href !== HUB && !isWebAddress(url), async (route) => {
+      const request = route.request();
+      let frame;
+      try { frame = request.frame(); } catch { /* Initial popup requests can precede their frame. */ }
+      if (!request.isNavigationRequest() || frame?.parentFrame()) {
+        await route.continue().catch(() => {});
+        return;
+      }
+      const tab = frame && tabsByPage.get(frame.page());
+      if (tab) {
+        tab.revision++;
+        tab.pending = null;
+        failNavigation(tab, BLOCKED_NAVIGATION);
+      }
+      await route.abort('blockedbyclient').catch(() => {});
+    });
     await openTab();
   } catch (error) {
     closed = true;
@@ -677,6 +827,7 @@ export async function createBrowserSession({ browser, send, browserProxy, onDown
     async close() {
       if (closed) return;
       closed = true;
+      resetFrames();
       clearInterval(ticker);
       await context.close().catch(() => {});
       tabs.clear();

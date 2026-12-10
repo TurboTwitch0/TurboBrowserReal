@@ -1,85 +1,180 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { BlockList, isIP } from 'node:net';
 
-const SESSION_SECONDS = 8 * 60 * 60;
-const cookieName = 'orbit_session';
+const bearerLifetime = 60 * 60 * 1000;
+const ticketLifetime = 30_000;
+const maxTickets = 1_024;
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
+const signedValueShape = /^[a-f0-9-]{36}(?:\.[a-f0-9-]{36})?\.\d{13}\.[\w-]{43}$/;
 
-export function createAccess({ production, origin, token }) {
-  if (production && (!origin || Buffer.byteLength(token || '') < 24)) {
-    throw new Error('Production requires ORBIT_ORIGIN and an ORBIT_ACCESS_TOKEN of at least 24 bytes.');
+function loopbackHost(host) {
+  try {
+    const url = new URL('http://' + host);
+    return url.host === host && loopback.has(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function canonicalIp(value) {
+  if (typeof value !== 'string') return null;
+  const candidate = value.trim().toLowerCase().replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, '');
+  const family = isIP(candidate);
+  if (family === 4) return candidate;
+  if (family === 6 && !candidate.includes('%')) return new URL('http://[' + candidate + ']').hostname.slice(1, -1);
+  return null;
+}
+
+export function createClientAddress(trustedNetworks = '') {
+  const trusted = new BlockList();
+  for (const input of trustedNetworks.split(',').map((value) => value.trim()).filter(Boolean)) {
+    const [address, rawPrefix, extra] = input.split('/');
+    const ip = canonicalIp(address);
+    if (!ip || extra !== undefined || (rawPrefix !== undefined && !/^\d{1,3}$/.test(rawPrefix))) {
+      throw new Error('ORBIT_TRUST_PROXY_NETWORKS must contain IP addresses or CIDR subnets.');
+    }
+    const isIPv4 = isIP(ip) === 4;
+    const bits = isIPv4 ? 32 : 128;
+    const prefix = rawPrefix === undefined ? bits : Number(rawPrefix);
+    if (prefix < 1 || prefix > bits) throw new Error('ORBIT_TRUST_PROXY_NETWORKS has an invalid or unrestricted prefix.');
+    trusted.addSubnet(ip, prefix, isIPv4 ? 'ipv4' : 'ipv6');
   }
 
-  const configuredOrigin = origin ? new URL(origin) : null;
-  if (configuredOrigin && (
-    configuredOrigin.origin !== origin ||
-    !['http:', 'https:'].includes(configuredOrigin.protocol) ||
-    (production && configuredOrigin.protocol === 'http:' &&
-      !loopback.has(configuredOrigin.hostname))
-  )) throw new Error('ORBIT_ORIGIN must be an exact HTTPS origin or an HTTP loopback origin.');
+  return (request) => {
+    let address = canonicalIp(request.socket.remoteAddress) || 'unknown';
+    const forwarded = request.headers['x-forwarded-for'];
+    if (typeof forwarded !== 'string' || forwarded.length > 512) return address;
+    const chain = forwarded.split(',');
+    if (chain.length > 10) return address;
+    for (const hop of chain.reverse()) {
+      const family = isIP(address);
+      if (!family || !trusted.check(address, family === 4 ? 'ipv4' : 'ipv6')) break;
+      const next = canonicalIp(hop);
+      if (!next) break;
+      address = next;
+    }
+    return address;
+  };
+}
 
-  const sign = (value) => createHmac('sha256', token).update(value).digest('base64url');
-  const equal = (a, b) => {
+export function createRateLimiter({ limit, interval, maxKeys = 2_048 }) {
+  const windows = new Map();
+  function prune(now = Date.now()) {
+    for (const [key, entry] of windows) {
+      if (entry.resetAt <= now) windows.delete(key);
+    }
+  }
+  function allow(key, now = Date.now()) {
+    const current = windows.get(key);
+    if (current?.resetAt > now) {
+      if (current.count >= limit) return false;
+      current.count += 1;
+      return true;
+    }
+    if (!current && windows.size >= maxKeys) return false;
+    windows.set(key, { count: 1, resetAt: now + interval });
+    return true;
+  }
+  return { allow, prune };
+}
+
+export function createAccess({ authRequired, origin, token, backendHost }) {
+  if (authRequired && (!origin || Buffer.byteLength(token || '') < 24)) {
+    throw new Error('Production requires ORBIT_ORIGIN and an ORBIT_ACCESS_TOKEN of at least 24 bytes.');
+  }
+  if (origin) {
+    let url;
+    try { url = new URL(origin); } catch {}
+    if (url?.origin !== origin || url.hostname.includes('*') || (url.protocol !== 'https:' &&
+      !(url.protocol === 'http:' && loopback.has(url.hostname)))) {
+      throw new Error('ORBIT_ORIGIN must be an exact HTTPS origin or an HTTP loopback origin.');
+    }
+  }
+  if (backendHost) {
+    let parsed;
+    try { parsed = new URL('https://' + backendHost); } catch {}
+    if (parsed?.host !== backendHost.toLowerCase() || parsed.hostname.includes('*')) {
+      throw new Error('ORBIT_BACKEND_HOST must be a hostname with an optional non-default port.');
+    }
+  }
+
+  const tickets = new Map();
+  const key = token ? createHmac('sha256', token).update('Orbit signed access v1').digest() : null;
+  const sign = (kind, value) => createHmac('sha256', key).update(kind + '\0' + value).digest('base64url');
+  function equal(a, b) {
     const left = Buffer.from(a);
     const right = Buffer.from(b);
     return left.length === right.length && timingSafeEqual(left, right);
-  };
-  const sameOrigin = (request) => {
-    try {
-      const observed = new URL(request.headers.origin);
-      if (observed.origin !== request.headers.origin) return false;
-      return origin ? observed.origin === origin :
-        observed.protocol === 'http:' && loopback.has(observed.hostname) && observed.host === request.headers.host;
-    } catch {
-      return false;
-    }
-  };
+  }
+
+  function hostAllowed(request) {
+    const { host } = request.headers;
+    if (typeof host !== 'string') return false;
+    if (backendHost) return host.toLowerCase() === backendHost.toLowerCase();
+    return authRequired || loopbackHost(host);
+  }
+
+  function originAllowed(request) {
+    if (origin) return request.headers.origin === origin;
+    return hostAllowed(request) && request.headers.origin === 'http://' + request.headers.host;
+  }
+
+  function mint(kind, data) {
+    const payload = data.join('.');
+    return payload + '.' + sign(kind, payload);
+  }
+
+  function unpack(kind, value) {
+    if (typeof value !== 'string' || !signedValueShape.test(value)) return null;
+    const fields = value.split('.');
+    const signature = fields.pop();
+    if (!equal(signature, sign(kind, fields.join('.')))) return null;
+    return fields;
+  }
+
+  function login(candidate) {
+    if (!authRequired || typeof candidate !== 'string' || !equal(sign('login', candidate), sign('login', token))) return null;
+    const expires = Date.now() + bearerLifetime;
+    return {
+      token: mint('access', [randomUUID(), expires]),
+      expiresAt: new Date(expires).toISOString(),
+    };
+  }
 
   function principal(request) {
-    if (!production) return 'local-development';
-    const cookie = (request.headers.cookie || '').split(/;\s*/).find((pair) => pair.startsWith(cookieName + '='));
-    const value = cookie?.slice(cookieName.length + 1) || '';
-    const [id, expiry, signature, extra] = value.split('.');
-    if (!id || !expiry || !signature || extra !== undefined || Number(expiry) <= Date.now()) return null;
-    return equal(signature, sign(id + '.' + expiry)) ? id : null;
+    if (!authRequired) return { id: 'local-development', expires: Infinity };
+    const value = /^Bearer ([\w.-]+)$/i.exec(request.headers.authorization || '')?.[1];
+    const fields = unpack('access', value);
+    if (!fields || fields.length !== 2) return null;
+    const [id, rawExpiry] = fields;
+    const expires = Number(rawExpiry);
+    return expires > Date.now() ? { id, expires } : null;
   }
 
-  let attempts = 0;
-  let retryAfter = 0;
-  function login(request, response) {
-    if (!sameOrigin(request)) return response.sendStatus(403);
-    if (Date.now() > retryAfter) {
-      retryAfter = Date.now() + 60_000;
-      attempts = 0;
+  function prune(now = Date.now()) {
+    for (const [nonce, { expires }] of tickets) {
+      if (expires <= now) tickets.delete(nonce);
     }
-    const candidate = typeof request.body?.token === 'string' ? request.body.token : '';
-    if (!equal(sign(candidate), sign(token))) {
-      attempts += 1;
-      if (attempts > 12) return response.set('Retry-After', '60').sendStatus(429);
-      return response.status(401).type('html').send(loginPage('Check your access token and try again.'));
-    }
-    const payload = randomUUID() + '.' + (Date.now() + SESSION_SECONDS * 1000);
-    response.cookie(cookieName, payload + '.' + sign(payload), {
-      httpOnly: true,
-      secure: configuredOrigin.protocol === 'https:',
-      sameSite: 'strict',
-      maxAge: SESSION_SECONDS * 1000,
-      path: '/',
-    });
-    return response.redirect(303, '/');
   }
-  return { principal, sameOrigin, login };
-}
 
-export function loginPage(message = '') {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in to Orbit</title>
-<style>
-*{box-sizing:border-box}body{min-height:100dvh;margin:0;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at top,#231d43,#0a0b15 66%);color:#eeeafc;font:16px system-ui}
-main{width:min(100%,400px);padding:32px;border:1px solid #413759;border-radius:20px;background:#141323}
-h1{margin:0 0 24px;font-size:26px}label{display:block;margin-bottom:8px}input,button{font:inherit;width:100%;border-radius:9px;padding:11px 12px}
-input{border:1px solid #524769;background:#0b0c16;color:inherit}button{margin-top:14px;border:0;background:#a28bff;color:#11101d;font-weight:650;cursor:pointer}p{color:#f9a9b4}
-</style></head><body><main><h1>Sign in to Orbit</h1>
-<form action="/login" method="post"><label for="token">Access token</label>
-<input id="token" name="token" type="password" autocomplete="current-password" required>
-<button type="submit">Open Orbit</button>${message ? '<p role="alert">' + message + '</p>' : ''}</form></main></body></html>`;
+  function issueTicket(session) {
+    if (tickets.size >= maxTickets) prune();
+    if (tickets.size >= maxTickets) return null;
+    const expires = Math.min(Date.now() + ticketLifetime, session.expires);
+    const nonce = randomUUID();
+    tickets.set(nonce, { id: session.id, expires, sessionExpires: session.expires });
+    return mint('ticket', [nonce, session.id, expires]);
+  }
+
+  function consumeTicket(value) {
+    const fields = unpack('ticket', value);
+    if (!fields || fields.length !== 3) return null;
+    const [nonce, id, rawExpiry] = fields;
+    const issued = tickets.get(nonce);
+    if (!issued || issued.id !== id || issued.expires !== Number(rawExpiry)) return null;
+    tickets.delete(nonce);
+    return issued.expires > Date.now() ? { id, expires: issued.sessionExpires } : null;
+  }
+
+  return { hostAllowed, originAllowed, login, principal, issueTicket, consumeTicket, prune };
 }

@@ -5,20 +5,21 @@ import { BlockList, connect, isIP } from 'node:net';
 
 const connectTimeout = 10_000;
 const idleTimeout = 120_000;
-const normalPorts = new Set([80, 443]);
+const maxDnsLookups = 64;
 const blocked = new BlockList();
 const globalIPv6 = new BlockList();
 
 for (const [address, prefix] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
-  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
-  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15],
+  ['168.63.129.16', 32], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24],
+  ['192.0.2.0', 24], ['192.31.196.0', 24], ['192.52.193.0', 24], ['192.88.99.0', 24],
+  ['192.168.0.0', 16], ['192.175.48.0', 24], ['198.18.0.0', 15],
   ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
 ]) blocked.addSubnet(address, prefix, 'ipv4');
 
 globalIPv6.addSubnet('2000::', 3, 'ipv6');
 for (const [address, prefix] of [
-  ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20],
+  ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['2620:4f:8000::', 48], ['3fff::', 20],
 ]) blocked.addSubnet(address, prefix, 'ipv6');
 
 const specialSuffixes = new Set([
@@ -38,6 +39,7 @@ class ProxyError extends Error {
 }
 
 function isPublic(address, family) {
+  if (isIP(address) !== family) return false;
   if (family === 4) return !blocked.check(address, 'ipv4');
   return family === 6 && globalIPv6.check(address, 'ipv6') && !blocked.check(address, 'ipv6');
 }
@@ -59,37 +61,56 @@ function parseTarget(rawUrl, type) {
     const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
     const port = Number(url.port || (tunnel ? 443 : 80));
     if (port < 1 || port > 65_535) throw Error();
-    const authority = `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
+    url.hostname = isIP(host) === 6 ? `[${host}]` : host;
+    const authority = `${url.hostname}:${port}`;
     return { host, port, authority, url };
   } catch {
     throw new ProxyError(400, 'Invalid browsing destination.');
   }
 }
 
-async function resolvePublic(host) {
-  const family = isIP(host);
-  if (family) {
-    if (!isPublic(host, family)) throw new ProxyError(403, 'This destination is blocked.');
-    return { address: host, family };
-  }
-
+async function withDnsDeadline(query) {
   let timer;
   try {
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new ProxyError(504, 'Name resolution timed out.')), connectTimeout);
       timer.unref();
     });
-    const records = await Promise.race([lookup(`${host}.`, { all: true }), timeout]);
-    if (!records.length || records.some(({ address, family }) => !isPublic(address, family))) {
-      throw new ProxyError(403, 'This destination is blocked.');
-    }
-    return records.find((record) => record.family === 4) ?? records[0];
-  } catch (error) {
-    if (error instanceof ProxyError) throw error;
-    throw new ProxyError(502, 'Could not resolve the destination.');
+    return await Promise.race([query, timeout]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function createPublicResolver(resolveAll = lookup) {
+  const pending = new Map();
+  return async (host) => {
+    const family = isIP(host);
+    if (family) {
+      if (!isPublic(host, family)) throw new ProxyError(403, 'This destination is blocked.');
+      return { address: host, family };
+    }
+
+    try {
+      if (!pending.has(host)) {
+        if (pending.size >= maxDnsLookups) throw new ProxyError(503, 'The browser network is busy.');
+        const query = resolveAll(`${host}.`, { all: true });
+        const clear = () => pending.delete(host);
+        // Keep the slot until the OS lookup finishes, even if callers have timed out.
+        void query.then(clear, clear);
+        pending.set(host, withDnsDeadline(query));
+      }
+      const records = await pending.get(host);
+      if (!records.length || records.some(({ address, family }) => !isPublic(address, family))) {
+        throw new ProxyError(403, 'This destination is blocked.');
+      }
+      // Return a numeric address so connecting cannot trigger a second DNS lookup.
+      return records.find((record) => record.family === 4) ?? records[0];
+    } catch (error) {
+      if (error instanceof ProxyError) throw error;
+      throw new ProxyError(502, 'Could not resolve the destination.');
+    }
+  };
 }
 
 function cleanHeaders(headers, upgrade = false) {
@@ -181,15 +202,19 @@ export async function createEgressProxy({ localTargetPort, trustedUpstream, upst
     throw new Error('The local test target must have a valid TCP port.');
   }
 
+  const resolvePublic = createPublicResolver();
   async function route(rawUrl, type) {
     const target = parseTarget(rawUrl, type);
     if (target.host === '127.0.0.1' && target.port === localTargetPort) {
       return { target, address: target.host, family: 4 };
     }
-    if (!normalPorts.has(target.port) || (!isIP(target.host) && !isPublicName(target.host))) {
+    // Chromium may tunnel an ordinary WebSocket over port 80, in addition to TLS on port 443.
+    if ((target.port !== 80 && (type !== 'connect' || target.port !== 443)) ||
+        (!isIP(target.host) && !isPublicName(target.host))) {
       throw new ProxyError(403, 'This destination is blocked.');
     }
     if (upstream) {
+      // In this mode the administrator's upstream proxy must enforce the resolved destination policy.
       if (!upstream.hosts.has(target.host)) throw new ProxyError(403, 'This host is outside the browsing policy.');
       return { target, upstream };
     }
