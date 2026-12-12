@@ -25,6 +25,10 @@ export const websocketURL = !configuredSocket || configuredSocket === expectedSo
 export const apiConfigError = enginePending ? null : !origin ? 'VITE_API_URL must be an HTTPS origin or an HTTP loopback origin.'
   : !websocketURL ? 'VITE_WS_URL must use the same host and port as VITE_API_URL and end at /ws.' : null;
 
+const ENGINE_STARTUP_TIMEOUT = 75_000;
+const ENGINE_STARTUP_RETRY_DELAY = 3_000;
+const ENGINE_STARTUP_STATUSES = new Set([502, 503, 504]);
+
 class ApiError extends Error {
   constructor(message, status = 0) {
     super(message);
@@ -69,12 +73,57 @@ async function parseJson(response) {
   throw new ApiError('Orbit received an invalid response from the browser engine.');
 }
 
+function waitForStartupRetry(signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, ENGINE_STARTUP_RETRY_DELAY);
+    function abort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
 export async function getApiConfig({ signal } = {}) {
-  const response = await request('/api/config', { signal });
-  if (!response.ok) throw new ApiError('Orbit could not load the browser engine configuration.', response.status);
-  const config = await parseJson(response);
-  if (typeof config.authRequired !== 'boolean') throw new ApiError('The browser engine configuration is incomplete.');
-  return config;
+  if (enginePending) throw new ApiError('The browser engine is not connected.');
+  if (apiConfigError) throw new ApiError(apiConfigError);
+
+  const deadline = AbortSignal.timeout(ENGINE_STARTUP_TIMEOUT);
+  const startupSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  try {
+    while (true) {
+      startupSignal.throwIfAborted();
+      let response;
+      try {
+        response = await request('/api/config', { signal: startupSignal, timeout: ENGINE_STARTUP_TIMEOUT });
+      } catch (error) {
+        startupSignal.throwIfAborted();
+        if (!(error instanceof ApiError) || !navigator.onLine) throw error;
+      }
+
+      // A sleeping host can send an HTML wait page while the engine starts.
+      const waitingPage = response?.ok && response.headers.get('content-type')?.startsWith('text/html');
+      if (response?.ok && !waitingPage) {
+        const config = await parseJson(response);
+        startupSignal.throwIfAborted();
+        if (typeof config.authRequired !== 'boolean') throw new ApiError('The browser engine configuration is incomplete.');
+        return config;
+      }
+      void response?.body?.cancel().catch(() => {});
+      if (response && !waitingPage && !ENGINE_STARTUP_STATUSES.has(response.status)) {
+        throw new ApiError('Orbit could not load the browser engine configuration.', response.status);
+      }
+      await waitForStartupRetry(startupSignal);
+    }
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (deadline.aborted) throw new ApiError('The browser engine did not finish starting. Try again shortly.');
+    throw error;
+  }
 }
 
 export async function loginApi(secret, { signal } = {}) {

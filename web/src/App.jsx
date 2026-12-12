@@ -293,7 +293,7 @@ function Omnibox({ addressRef, active, history, ready, navigate, notify }) {
   );
 }
 
-function Hub({ shortcuts, ready, navigate, engine, openSettings }) {
+function Hub({ shortcuts, ready, engineStarting, navigate, engine, openSettings }) {
   const [query, setQuery] = useState('');
   const [time, setTime] = useState(() => new Date());
   useEffect(() => {
@@ -317,6 +317,11 @@ function Hub({ shortcuts, ready, navigate, engine, openSettings }) {
         {enginePending && (
           <p className="engine-pending-notice" id="orbit-engine-pending" role="status">
             <WifiOff size={16} aria-hidden="true" />{PENDING_NOTICE}
+          </p>
+        )}
+        {engineStarting && (
+          <p className="engine-pending-notice" role="status">
+            <Clock3 size={16} aria-hidden="true" />Checking the browser engine. It may take about a minute to start.
           </p>
         )}
         <form className="hub-search" onSubmit={(event) => {
@@ -894,7 +899,8 @@ export default function App() {
           ) : ready && active?.url && active.url !== HOME_URL ? (
             <RemoteView key={active.id} tabId={active.id} frameRef={frameRef} send={send} />
           ) : (
-            <Hub shortcuts={shortcuts} ready={ready} navigate={navigate} engine={settings.searchEngine}
+            <Hub shortcuts={shortcuts} ready={ready} engineStarting={!enginePending && !config}
+              navigate={navigate} engine={settings.searchEngine}
               openSettings={() => setPane('settings')} />
           )}
         </div>
